@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.4.0: camera-attached startup countdown only, Backhand 30 Bolas
+// Eleven Table Tennis / Quest 3 - v0.6.0: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -14,11 +14,18 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <initializer_list>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <sys/stat.h>
+#include <dirent.h>
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.4.0", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.0", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -356,6 +363,192 @@ static TableGeometry findTableGeometry(Api& api,void* tableGO,void* goClass,
   return geom;
 }
 
+// ============================================================================
+// v0.6.0: suporte comum (APIs IL2CPP opcionais, config.txt, quadro da mesa).
+// ============================================================================
+using GcNew=uint32_t(*)(void*,bool);
+using GcGet=void*(*)(uint32_t);
+using GcFree=void(*)(uint32_t);
+using ClassGetMethods=void*(*)(void*,void**);
+using MethodGetName=const char*(*)(void*);
+using MethodGetParamCount=uint32_t(*)(void*);
+using MethodGetParam=const void*(*)(void*,uint32_t);
+using TypeGetName=char*(*)(const void*);
+using ImageGetClassCount=size_t(*)(void*);
+using ImageGetClass=void*(*)(void*,size_t);
+using ClassGetName=const char*(*)(void*);
+using ClassGetNamespace=const char*(*)(void*);
+
+struct ApiExtra {
+  bool ready=false;
+  GcNew gc_new{}; GcGet gc_get{}; GcFree gc_free{};
+  ClassGetMethods class_get_methods{}; MethodGetName method_get_name{};
+  MethodGetParamCount method_param_count{}; MethodGetParam method_get_param{};
+  TypeGetName type_get_name{};
+  ImageGetClassCount image_class_count{}; ImageGetClass image_get_class{};
+  ClassGetName class_get_name{}; ClassGetNamespace class_get_namespace{};
+  bool init(void* h) {
+    if(ready) return true;
+    if(!h) return false;
+    auto sym=[h](const char* n){ return dlsym(h,n); };
+    gc_new=reinterpret_cast<GcNew>(sym("il2cpp_gchandle_new"));
+    gc_get=reinterpret_cast<GcGet>(sym("il2cpp_gchandle_get_target"));
+    gc_free=reinterpret_cast<GcFree>(sym("il2cpp_gchandle_free"));
+    class_get_methods=reinterpret_cast<ClassGetMethods>(sym("il2cpp_class_get_methods"));
+    method_get_name=reinterpret_cast<MethodGetName>(sym("il2cpp_method_get_name"));
+    method_param_count=reinterpret_cast<MethodGetParamCount>(sym("il2cpp_method_get_param_count"));
+    method_get_param=reinterpret_cast<MethodGetParam>(sym("il2cpp_method_get_param"));
+    type_get_name=reinterpret_cast<TypeGetName>(sym("il2cpp_type_get_name"));
+    image_class_count=reinterpret_cast<ImageGetClassCount>(sym("il2cpp_image_get_class_count"));
+    image_get_class=reinterpret_cast<ImageGetClass>(sym("il2cpp_image_get_class"));
+    class_get_name=reinterpret_cast<ClassGetName>(sym("il2cpp_class_get_name"));
+    class_get_namespace=reinterpret_cast<ClassGetNamespace>(sym("il2cpp_class_get_namespace"));
+    ready=(gc_new&&gc_get&&gc_free);
+    if(!ready) LOGE("v0.6.0: gchandle IL2CPP indisponivel; rastreio da bola desligado");
+    return ready;
+  }
+};
+static ApiExtra X;
+
+// Objeto Unity "segurado" para o coletor de lixo nao liberar o ponteiro.
+struct Pinned {
+  uint32_t h=0;
+  void set(void* obj){ reset(); if(obj && X.ready) h=X.gc_new(obj,false); }
+  void* get() const { return (h && X.ready) ? X.gc_get(h) : nullptr; }
+  void reset(){ if(h && X.ready) X.gc_free(h); h=0; }
+};
+
+// Escolhe o overload exato pelo tipo dos parametros (ex.: Put(string,string)).
+static void* findMethodTyped(void* klass,const char* name,
+                             std::initializer_list<const char*> params) {
+  if(!klass || !X.class_get_methods || !X.method_get_name ||
+     !X.method_param_count || !X.method_get_param || !X.type_get_name) return nullptr;
+  void* iter=nullptr;
+  while(void* m=X.class_get_methods(klass,&iter)) {
+    const char* n=X.method_get_name(m);
+    if(!n || std::strcmp(n,name)!=0) continue;
+    if(X.method_param_count(m)!=params.size()) continue;
+    bool ok=true; uint32_t i=0;
+    for(const char* want:params){
+      char* got=X.type_get_name(X.method_get_param(m,i++));
+      if(!got || std::strcmp(got,want)!=0) ok=false;
+      if(got) std::free(got);
+      if(!ok) break;
+    }
+    if(ok) return m;
+  }
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// config.txt no Quest:
+//   /sdcard/Android/data/quest.eleven.forfunlabs/files/ElevenTraining/config.txt
+// ---------------------------------------------------------------------------
+struct Config {
+  std::string url;
+  std::string token;
+  std::string participante="P00";
+  bool canhoto=false;
+};
+static Config g_cfg;
+static std::string g_dataDir;
+
+static std::string trimStr(const std::string& s){
+  size_t a=0,b=s.size();
+  while(a<b && (s[a]==' '||s[a]=='\t'||s[a]=='\r'||s[a]=='\n')) ++a;
+  while(b>a && (s[b-1]==' '||s[b-1]=='\t'||s[b-1]=='\r'||s[b-1]=='\n')) --b;
+  return s.substr(a,b-a);
+}
+static bool makeDirs(const std::string& path){
+  std::string cur;
+  for(size_t i=0;i<=path.size();++i){
+    if(i==path.size() || path[i]=='/'){
+      if(!cur.empty()) ::mkdir(cur.c_str(),0775);
+    }
+    if(i<path.size()) cur.push_back(path[i]);
+  }
+  struct stat st{};
+  return ::stat(path.c_str(),&st)==0 && S_ISDIR(st.st_mode);
+}
+static bool fileExists(const std::string& p){ struct stat st{}; return ::stat(p.c_str(),&st)==0; }
+static bool writeText(const std::string& path,const std::string& text){
+  std::ofstream f(path,std::ios::binary|std::ios::trunc);
+  if(!f) return false;
+  f<<text;
+  return static_cast<bool>(f);
+}
+static std::string readText(const std::string& path){
+  std::ifstream f(path,std::ios::binary);
+  if(!f) return {};
+  return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+}
+static void parseConfig(const std::string& text){
+  size_t pos=0;
+  while(pos<text.size()){
+    size_t end=text.find('\n',pos); if(end==std::string::npos) end=text.size();
+    std::string line=trimStr(text.substr(pos,end-pos)); pos=end+1;
+    if(line.empty()||line[0]=='#') continue;
+    size_t eq=line.find('='); if(eq==std::string::npos) continue;
+    std::string k=trimStr(line.substr(0,eq)), v=trimStr(line.substr(eq+1));
+    for(auto& ch:k) ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if(k=="url") g_cfg.url=v;
+    else if(k=="token") g_cfg.token=v;
+    else if(k=="participante" && !v.empty()) g_cfg.participante=v;
+    else if(k=="mao") g_cfg.canhoto=(v=="canhoto"||v=="Canhoto"||v=="CANHOTO");
+  }
+}
+static const char* kConfigTemplate =
+  "# Eleven Quest Training - configuracao (v0.6.0)\n"
+  "# Cole aqui o endereco do App da Web do Google Apps Script (termina em /exec)\n"
+  "url=\n"
+  "# Mesmo codigo escrito em TOKEN no script do Google\n"
+  "token=\n"
+  "# Identificacao do participante (vai no nome da planilha)\n"
+  "participante=P01\n"
+  "# destro ou canhoto (canhoto espelha os alvos A e B)\n"
+  "mao=destro\n";
+
+static void loadConfig(){
+  static const char* dirs[]={
+    "/sdcard/Android/data/quest.eleven.forfunlabs/files/ElevenTraining",
+    "/storage/emulated/0/Android/data/quest.eleven.forfunlabs/files/ElevenTraining"
+  };
+  for(const char* d:dirs){
+    if(fileExists(std::string(d)+"/config.txt")){ g_dataDir=d; break; }
+  }
+  if(g_dataDir.empty()){
+    for(const char* d:dirs){ if(makeDirs(d)){ g_dataDir=d; break; } }
+  }
+  if(g_dataDir.empty()){
+    LOGE("v0.6.0: pasta ElevenTraining nao pode ser criada; planilhas desligadas");
+    return;
+  }
+  makeDirs(g_dataDir+"/pendentes");
+  makeDirs(g_dataDir+"/enviados");
+  makeDirs(g_dataDir+"/csv");
+  const std::string cfgPath=g_dataDir+"/config.txt";
+  if(!fileExists(cfgPath)){
+    writeText(cfgPath,kConfigTemplate);
+    LOGI("v0.6.0: config.txt modelo criado em %s",cfgPath.c_str());
+  }
+  parseConfig(readText(cfgPath));
+  LOGI("v0.6.0: config participante=%s mao=%s url=%s token=%s pasta=%s",
+       g_cfg.participante.c_str(),g_cfg.canhoto?"canhoto":"destro",
+       g_cfg.url.empty()?"VAZIA (so CSV local)":"ok",
+       g_cfg.token.empty()?"vazio":"ok",g_dataDir.c_str());
+}
+
+// Referencia da mesa para o rastreio: uma placa de alvo, filha da mesa, cuja
+// posicao local e conhecida. Se a mesa for recentralizada, a ancora acompanha.
+struct TableFrame {
+  bool valid=false;
+  Pinned plate;        // Transform da placa externa do primeiro alvo
+  Vec3 plateLocal{};   // posicao dela no referencial da mesa (m)
+  Vec3 anchor{};       // centro do tampo (m, mundo)
+  Quaternion q{0,0,0,1};
+};
+static TableFrame g_frame;
+
 static void createTargets() {
   Api a;
   if (!a.init()) return;
@@ -419,79 +612,105 @@ static void createTargets() {
   }
   LOGI("Ancora final dos alvos=(%.3f,%.3f,%.3f), geometria=%s",
        anchor.x,anchor.y,anchor.z,geometry.found?"tampo real":"SurfaceSpace");
-  constexpr float xs[]={-0.46f,0.0f,0.46f};
-  constexpr const char* names[]={"Esquerda","Centro","Direita"};
-  int created=0;
-  for (int i=0;i<3;++i) {
-    LOGI("Criando alvo %d/3", i+1);
-    int primitiveCylinder=2; // UnityEngine.PrimitiveType.Cylinder
-    void* disk=call1(a,createPrimitive,nullptr,&primitiveCylinder);
-    if(!disk){LOGE("CreatePrimitive falhou alvo %d",i);continue;}
+  // ------------------------------------------------------------------------
+  // v0.5.0: dois alvos quadrados com centro interno (estilo "mosca" do alvo).
+  // Ancora = centro do tampo encontrado pela rotina da v0.2.6 (inalterada).
+  // Eixo local +Z aponta para o lado do robo; +X e a direita de quem olha
+  // para o robo (mesma convencao dos alvos antigos: xs=-0.46..+0.46, z=+0.86).
+  // Mesa oficial: 2,74 m x 1,525 m -> meia-comprimento 1,37; meia-largura 0,7625.
+  //   A = diagonal funda (alvo principal)   B = paralela funda
+  //   centros a 0,37 m da linha de fundo e 0,40 m da lateral
+  //   quadrado externo 25 x 25 cm; quadrado interno 8 x 8 cm
+  // ------------------------------------------------------------------------
+  constexpr float kHalfLength=1.37f, kHalfWidth=0.7625f;
+  constexpr float kFromEndLine=0.37f, kFromSideLine=0.40f;
+  constexpr float kOuterSize=0.25f, kInnerSize=0.08f;
+  constexpr float kOuterY=0.008f, kInnerY=0.0105f, kThickness=0.002f; // sem z-fighting
+  const bool      kRightHanded=!g_cfg.canhoto; // config.txt: mao=canhoto espelha A/B
+  constexpr bool  kShowTargetB=true;  // false: mostra so o alvo A
+  constexpr float zc=kHalfLength-kFromEndLine;   // 1,00 m a frente do centro
+  constexpr float xc=kHalfWidth-kFromSideLine;   // 0,3625 m do eixo central
+  // Destro, backhand saindo do lado esquerdo: paralela cai na esquerda (-X),
+  // diagonal cruza para a direita (+X).
+  const float sideA=kRightHanded? 1.f:-1.f;
+  struct TargetSpec { const char* name; float x; Color outer; Color inner; };
+  const TargetSpec specs[]={
+    {"A_Diagonal", sideA*xc,  Color{1.00f,0.42f,0.10f,1.f}, Color{1.f,1.f,1.f,1.f}},
+    {"B_Paralela",-sideA*xc,  Color{0.42f,0.36f,0.95f,1.f}, Color{1.f,1.f,1.f,1.f}},
+  };
+  const int targetCount=kShowTargetB?2:1;
+  void* colliderType=a.type_get_object(a.class_get_type(collider));
+  void* rendererType=a.type_get_object(a.class_get_type(renderer));
+
+  // Cria uma placa quadrada fina (Cube), sem collider, alinhada a mesa.
+  auto makePlate=[&](const std::string& name,Vec3 local,float size,float height,
+                     const Color& color)->void*{
+    int primitiveCube=3; // UnityEngine.PrimitiveType.Cube
+    void* plate=call1(a,createPrimitive,nullptr,&primitiveCube);
+    if(!plate){LOGE("CreatePrimitive falhou: %s",name.c_str());return nullptr;}
     if(setName){
-      auto n=std::string("Eleven_Alvo_Amarelo_")+names[i];
-      void* name=a.str_new(n.c_str());
-      write1(a,setName,disk,name);
+      void* n=a.str_new(name.c_str());
+      write1(a,setName,plate,n);
     }
-    // CreatePrimitive includes a physics collider. Disable it *before* placing it on the table.
-    void* colliderType=a.type_get_object(a.class_get_type(collider));
-    auto hitbox=call1(a,getComponent,disk,colliderType);
+    // CreatePrimitive inclui collider: desligar antes de colocar na mesa,
+    // para nao interferir na bola.
+    auto hitbox=call1(a,getComponent,plate,colliderType);
     bool disabled=false;
-    if (!hitbox || !write1(a,setColliderEnabled,hitbox,&disabled)) {
-      LOGE("Nao consegui desativar collider do alvo %d; descartando o objeto", i);
-      if(destroy){void* arg=disk;call1(a,destroy,nullptr,arg);}
-      continue;
+    if(!hitbox || !write1(a,setColliderEnabled,hitbox,&disabled)){
+      LOGE("Nao consegui desativar collider de %s; descartando",name.c_str());
+      if(destroy){void* arg=plate;call1(a,destroy,nullptr,arg);}
+      return nullptr;
     }
-    void* diskTransform=a.call(getTransform,disk);
-    if(!diskTransform)continue;
-    // The PC mod's physical, unscaled spacing: (-.46,0,+.46) and +.86 on Z.
-    // Anchor Y from actual tabletop Renderers, without arbitrary offsets.
-    // Parent will follow GameTable after its VR recentering.
-    Vec3 local{xs[i],0.008f,0.86f};
+    void* plateTransform=a.call(getTransform,plate);
+    if(!plateTransform)return nullptr;
     const Vec3 rotated=rotateByQuaternion(q,local);
-    Vec3 world{anchor.x+rotated.x,
-               anchor.y+rotated.y,
-               anchor.z+rotated.z};
-    LOGI("Alvo %d: posicao em metros=(%.3f,%.3f,%.3f)",
-         i+1,world.x,world.y,world.z);
-    if (!write1(a,setPosition,diskTransform,&world)) {
-      LOGE("Falha ao posicionar alvo %d",i+1); continue;
+    Vec3 world{anchor.x+rotated.x,anchor.y+rotated.y,anchor.z+rotated.z};
+    if(!write1(a,setPosition,plateTransform,&world)){
+      LOGE("Falha ao posicionar %s",name.c_str());return nullptr;
     }
-    Vec3 scale{0.18f,0.001f,0.18f};
-    write1(a,setScale,diskTransform,&scale);
-    if(surfaceTransform&&setRotation) write1(a,setRotation,diskTransform,&q);
-    if(getComponent && renderer && getMaterial && setColor){
-      void* type=a.type_get_object(a.class_get_type(renderer));
-      void* render=call1(a,getComponent,disk,type);
-      if (render) {
-        auto mat=a.call(getMaterial,render);
-        if (mat) {
-          Color yellow{1.0f,0.83f,0.05f,1.0f};
-          if (!write1(a,setColor,mat,&yellow))
-            LOGE("Nao consegui definir cor do alvo %d",i+1);
-        } else {
-          LOGE("Sem material para o alvo %d",i+1);
-        }
-      } else {
-        LOGE("Sem Renderer para o alvo %d",i+1);
-      }
-    }
-    // Follow the GameTable when the user repositions it in VR.
-    // worldPositionStays=true keeps the positions calibrated above.
+    Vec3 scale{size,height,size}; // Cube tem 1 m de lado: escala = medida em metros
+    write1(a,setScale,plateTransform,&scale);
+    if(surfaceTransform&&setRotation) write1(a,setRotation,plateTransform,&q);
+    void* render=call1(a,getComponent,plate,rendererType);
+    void* mat=render?a.call(getMaterial,render):nullptr;
+    Color c=color;
+    if(!mat || !write1(a,setColor,mat,&c))
+      LOGE("Nao consegui definir cor de %s",name.c_str());
+    // Segue a mesa quando ela e recentralizada em VR.
     bool parented=false;
     if(tableParent && setParent){
       bool keepWorld=true;
       void* parentArgs[]={tableParent,&keepWorld};
       void* ex=nullptr;
-      a.invoke(setParent,diskTransform,parentArgs,&ex);
+      a.invoke(setParent,plateTransform,parentArgs,&ex);
       parented=(ex==nullptr);
-      LOGI("Alvo %d: associado ao pai da mesa = %s", i+1,
-           parented?"sim":"nao");
     }
-    // DontDestroyOnLoad only applies to root objects, not children.
-    if(!parented && dontDestroy){call1(a,dontDestroy,nullptr,disk);}
-    ++created;
+    if(!parented && dontDestroy){call1(a,dontDestroy,nullptr,plate);}
+    LOGI("%s: local=(%.3f,%.3f,%.3f) mundo=(%.3f,%.3f,%.3f) lado=%.2f m pai_mesa=%s",
+         name.c_str(),local.x,local.y,local.z,world.x,world.y,world.z,size,
+         parented?"sim":"nao");
+    return plateTransform;
+  };
+
+  int created=0;
+  for(int i=0;i<targetCount;++i){
+    const TargetSpec& t=specs[i];
+    LOGI("Criando alvo %s (%d/%d)",t.name,i+1,targetCount);
+    const std::string base=std::string("Eleven_Alvo_")+t.name;
+    void* outer=makePlate(base+"_Externo",Vec3{t.x,kOuterY,zc},kOuterSize,kThickness,t.outer);
+    void* inner=makePlate(base+"_Centro", Vec3{t.x,kInnerY,zc},kInnerSize,kThickness,t.inner);
+    if(outer&&inner)++created;
+    // v0.6.0: a primeira placa vira a referencia da mesa para o rastreio da bola.
+    if(outer && !g_frame.valid && X.init(a.handle)){
+      g_frame.plate.set(outer);
+      g_frame.plateLocal=Vec3{t.x,kOuterY,zc};
+      g_frame.anchor=anchor;
+      g_frame.q=q;
+      g_frame.valid=true;
+    }
   }
-  LOGI("Alvos criados: %d/3; verificacao visual ainda necessaria",created);
+  LOGI("Alvos quadrados criados: %d/%d; verificacao visual ainda necessaria",
+       created,targetCount);
 }
 
 // ============================================================================
@@ -896,6 +1115,651 @@ static void attachDisplayToCamera() {
   else displayValue(-1);
 }
 
+// ============================================================================
+// v0.6.0: rastreio da bola, classificacao de cada tentativa e planilha do bloco.
+//
+// Referencial da planilha (cm), visto de quem joga:
+//   origem = canto inferior ESQUERDO da metade do robo, na linha da rede;
+//   X = lateral (0 na lateral esquerda, 152,5 na direita);
+//   Y = profundidade (0 na rede, 137 na linha de fundo).
+//   Bolas validas ficam sempre no primeiro quadrante.
+// Alvos: tentativas impares = alvo da direita; pares = alvo da esquerda.
+// ============================================================================
+static constexpr float kTableHalfW=0.7625f, kTableHalfL=1.37f;
+static constexpr float kBallR=0.02f, kNetH=0.1525f, kGravity=9.81f;
+static constexpr float kTargetSideCm=40.f, kTargetEndCm=37.f;
+
+enum class ShotResult : uint8_t { Pendente, Acerto, Rede, Longa, Lateral, SemRebatida, Indeterminado };
+static const char* resultName(ShotResult r){
+  switch(r){
+    case ShotResult::Acerto: return "Acerto";
+    case ShotResult::Rede: return "Rede";
+    case ShotResult::Longa: return "Longa";
+    case ShotResult::Lateral: return "Lateral";
+    case ShotResult::SemRebatida: return "Sem rebatida";
+    case ShotResult::Indeterminado: return "Indeterminado";
+    default: return "Pendente";
+  }
+}
+static bool isTotalError(ShotResult r){
+  return r==ShotResult::Rede||r==ShotResult::Longa||r==ShotResult::Lateral||r==ShotResult::SemRebatida;
+}
+
+struct ShotRecord {
+  int index=0;                       // 1..30
+  ShotResult result=ShotResult::Pendente;
+  float x=NAN,y=NAN;                 // cm: quique valido na mesa do robo
+  float xo=NAN,yo=NAN;               // cm: onde cruzou a altura da mesa (bola fora)
+  float netH=NAN;                    // cm: altura da bola sobre a mesa ao chegar na rede
+  float t=0.f;                       // s desde o inicio do bloco
+};
+
+struct Candidate {
+  Pinned tr;
+  void* raw=nullptr;                 // so para comparar identidade nas varreduras
+  std::string name;
+  bool havePrev=false,haveV=false;
+  Vec3 p1{}; Vec3 v{}; double t1=0;
+  enum Phase : uint8_t { Idle, Incoming, Outgoing } phase=Idle;
+  int shot=-1; double phaseStart=0;
+  float maxZ=-10.f; float netY=NAN; float yAtMaxZ=NAN;
+  bool descValid=false; Vec3 descP{}; Vec3 descV{}; double descT=0; // ultima amostra descendo
+  bool desc0Valid=false; Vec3 desc0P{}; Vec3 desc0V{}; double desc0T=0; // a anterior
+  int debugSamples=0;
+};
+
+struct Tracker {
+  bool ready=false;
+  // Unity
+  void* getPosition{}; void* getRotation{}; void* objGetName{};
+  void* goGetTransform{}; void* compGetTransform{}; void* compGetGameObject{};
+  void* findObjects{}; void* goType{}; void* rbType{};
+  // bloco
+  std::vector<Candidate> cands;
+  bool blockActive=false; std::vector<ShotRecord> shots;
+  double blockStart=0, lastRelease=-100, lastShotStart=-100;
+  bool releasePending=false; int released=0;
+  double scanAt1=-1, scanAt2=-1; int scans=0; bool rbLogged=false;
+  int namesLogged=0;
+  double lastTick=-1;
+  // envio
+  void* uwrPut{}; void* uwrSetMethod{}; void* uwrSetHeader{}; void* uwrSend{};
+  void* uwrIsDone{}; void* uwrCode{}; void* uwrError{}; void* uwrDispose{};
+  void* uwrSetTimeout{}; void* uwrGetDownload{}; void* dlGetText{};
+  Pinned request; bool uploading=false; double uploadStart=0;
+  std::string uploadFile; int uploadStage=0; double nextPendingCheck=20.0;
+  void* uwrGet{};
+};
+static Tracker trk;
+
+static double nowSeconds(){
+  using namespace std::chrono;
+  static const auto t0=SteadyClock::now();
+  return duration<double>(SteadyClock::now()-t0).count();
+}
+
+// --- referencial da mesa ----------------------------------------------------
+static Quaternion conjugate(const Quaternion& q){ return {-q.x,-q.y,-q.z,q.w}; }
+static Vec3 worldToTable(const Vec3& p){
+  Vec3 d{p.x-g_frame.anchor.x,p.y-g_frame.anchor.y,p.z-g_frame.anchor.z};
+  return rotateByQuaternion(conjugate(g_frame.q),d);
+}
+static void refreshTableFrame(){
+  auto& a=drill.api;
+  void* tr=g_frame.plate.get();
+  if(!tr||!trk.getPosition||!trk.getRotation) return;
+  void* bp=a.call(trk.getPosition,tr); void* bq=a.call(trk.getRotation,tr);
+  if(!bp||!bq) return;
+  Vec3 p{}; Quaternion q{};
+  std::memcpy(&p,a.unbox(bp),sizeof(p)); std::memcpy(&q,a.unbox(bq),sizeof(q));
+  if(!std::isfinite(p.x)||!std::isfinite(q.w)) return;
+  const Vec3 off=rotateByQuaternion(q,g_frame.plateLocal);
+  g_frame.q=q;
+  g_frame.anchor=Vec3{p.x-off.x,p.y-off.y,p.z-off.z};
+}
+
+// Mesa (m, referencial local) -> planilha (cm). +X local = direita de quem joga.
+static float sheetX(float lx){ return (lx+kTableHalfW)*100.f; }
+static float sheetY(float lz){ return lz*100.f; }
+static bool shotTargetIsRight(int index){ return (index%2)==1; }
+static float targetXcm(int index){
+  return shotTargetIsRight(index) ? 2*kTableHalfW*100.f-kTargetSideCm : kTargetSideCm;
+}
+static float targetYcm(){ return kTableHalfL*100.f-kTargetEndCm; }
+static const char* targetLabel(int index){
+  // Destro: alvo da direita = A (diagonal). Canhoto: espelhado.
+  const bool right=shotTargetIsRight(index);
+  return (right!=g_cfg.canhoto) ? "A" : "B";
+}
+
+// --- fim de cada tentativa ---------------------------------------------------
+static void maybeFinishBlock(double now,const char* why);
+static void resolveShot(Candidate& c,ShotResult r,double now,
+                        float lx=NAN,float lz=NAN,float netY=NAN){
+  if(c.shot<0||c.shot>=static_cast<int>(trk.shots.size())){ c.phase=Candidate::Idle; c.shot=-1; return; }
+  ShotRecord& s=trk.shots[c.shot];
+  s.result=r;
+  s.t=static_cast<float>(now-trk.blockStart);
+  if(r==ShotResult::Acerto){ s.x=sheetX(lx); s.y=sheetY(lz); }
+  else if(r==ShotResult::Longa||r==ShotResult::Lateral){ s.xo=sheetX(lx); s.yo=sheetY(lz); }
+  if(std::isfinite(netY)) s.netH=netY*100.f;
+  LOGI("v0.6.0: tentativa %d alvo %s -> %s X=%.1f Y=%.1f Xfora=%.1f Yfora=%.1f rede=%.1f cm (%s)",
+       s.index,targetLabel(s.index),resultName(r),s.x,s.y,s.xo,s.yo,s.netH,c.name.c_str());
+  c.phase=Candidate::Idle; c.shot=-1;
+  maybeFinishBlock(now,"tentativa resolvida");
+}
+
+// Ponto de contato com a mesa, extrapolando a parabola a partir da ultima
+// amostra antes do quique (p0, v0). Centro da bola toca em y = raio.
+static float contactTime(const Vec3& p0,const Vec3& v0){
+  const float h=p0.y-kBallR;
+  if(h<=0.f) return 0.f;
+  const float disc=v0.y*v0.y+2.f*kGravity*h;
+  return (v0.y+std::sqrt(std::max(0.f,disc)))/kGravity;
+}
+static Vec3 ballisticContact(const Vec3& p0,const Vec3& v0){
+  const float t=std::clamp(contactTime(p0,v0),0.f,0.1f);
+  return Vec3{p0.x+v0.x*t,kBallR,p0.z+v0.z*t};
+}
+
+// Nucleo puro (testado no PC): recebe a posicao local da bola neste quadro.
+static void processSample(Candidate& c,const Vec3& L,double now){
+  if(!c.havePrev){ c.p1=L; c.t1=now; c.havePrev=true; return; }
+  const double dt=now-c.t1;
+  if(dt<1e-4) return;
+  const Vec3 v{static_cast<float>((L.x-c.p1.x)/dt),static_cast<float>((L.y-c.p1.y)/dt),
+               static_cast<float>((L.z-c.p1.z)/dt)};
+  const float speed=std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);
+  const Vec3 p0=c.p1;
+  if(speed>45.f){ // teletransporte (bola reaproveitada): recomeca sem tentativa
+    if(c.phase!=Candidate::Idle) resolveShot(c,ShotResult::Indeterminado,now);
+    c.p1=L; c.t1=now; c.haveV=false; return;
+  }
+  switch(c.phase){
+    case Candidate::Idle: {
+      const bool fromRobot=L.z>0.5f && v.z<-1.5f && L.y>0.03f && L.y<1.6f && std::fabs(L.x)<1.5f;
+      if(trk.blockActive && trk.releasePending && fromRobot &&
+         now-trk.lastRelease<1.5 && now-trk.lastShotStart>0.6 &&
+         static_cast<int>(trk.shots.size())<kSeriesLaunches){
+        ShotRecord rec; rec.index=static_cast<int>(trk.shots.size())+1;
+        trk.shots.push_back(rec);
+        c.shot=rec.index-1; c.phase=Candidate::Incoming; c.phaseStart=now;
+        c.maxZ=-10.f; c.netY=NAN; c.yAtMaxZ=NAN; c.debugSamples=0;
+        trk.lastShotStart=now; trk.releasePending=false;
+        LOGI("v0.6.0: tentativa %d iniciada (%s) z=%.2f vz=%.2f",rec.index,c.name.c_str(),L.z,v.z);
+      }
+      break;
+    }
+    case Candidate::Incoming: {
+      // A bola ja vinha na direcao do jogador (foi assim que entrou nesta fase).
+      if(v.z>0.8f && L.z<-0.25f){
+        c.phase=Candidate::Outgoing; c.phaseStart=now; c.maxZ=L.z; c.yAtMaxZ=L.y;
+        c.descValid=false; c.desc0Valid=false;
+        LOGI("v0.6.0: tentativa %d rebatida em z=%.2f y=%.2f",c.shot+1,L.z,L.y);
+      } else if(v.z>0.8f){
+        // a bola do robo voltou antes de chegar ao jogador (ex.: bateu na rede)
+        resolveShot(c,ShotResult::Indeterminado,now);
+      } else if(L.z<-(kTableHalfL+1.2f) || L.y<-0.6f || now-c.phaseStart>3.5){
+        resolveShot(c,ShotResult::SemRebatida,now);
+      }
+      break;
+    }
+    case Candidate::Outgoing: {
+      // altura ao passar pelo plano da rede
+      if(p0.z<0.f && L.z>=0.f && L.z>p0.z)
+        c.netY=p0.y+(L.y-p0.y)*(-p0.z)/(L.z-p0.z);
+      if(L.z>c.maxZ){ c.maxZ=L.z; c.yAtMaxZ=L.y; }
+      // Quique: subia de novo logo depois de uma amostra descendo perto do tampo.
+      // O ponto e extrapolado da ultima amostra descendo (independe de o quique
+      // ter caido no meio de um quadro).
+      const bool bounce=v.y>0.2f && c.descValid && c.descP.y<0.15f && L.y<0.25f &&
+                        now-c.descT<0.12;
+      if(v.y<-0.2f){
+        if(c.descValid){ c.desc0Valid=true; c.desc0P=c.descP; c.desc0V=c.descV; c.desc0T=c.descT; }
+        c.descValid=true; c.descP=L; c.descV=v; c.descT=now;
+      }
+      if(bounce){
+        c.descValid=false;
+        // Se o quique caiu no meio do quadro, a ultima amostra "descendo" ja e
+        // pos-quique (velocidade media ainda negativa). Nesse caso, a anterior
+        // chega ao tampo antes dela: usar a anterior.
+        Vec3 fromP=c.descP, fromV=c.descV;
+        if(c.desc0Valid && contactTime(c.desc0P,c.desc0V)<=static_cast<float>(c.descT-c.desc0T)+1e-4f){
+          fromP=c.desc0P; fromV=c.desc0V;
+        }
+        c.desc0Valid=false;
+        const Vec3 hit=ballisticContact(fromP,fromV);
+        const bool insideW=std::fabs(hit.x)<=kTableHalfW+0.02f;
+        if(hit.z<=0.f) resolveShot(c,ShotResult::Rede,now,NAN,NAN,c.netY);
+        else if(insideW && hit.z<=kTableHalfL+0.02f)
+          resolveShot(c,ShotResult::Acerto,now,hit.x,hit.z,c.netY);
+        else if(hit.z>kTableHalfL) resolveShot(c,ShotResult::Longa,now,hit.x,hit.z,c.netY);
+        else resolveShot(c,ShotResult::Lateral,now,hit.x,hit.z,c.netY);
+        break;
+      }
+      // caiu abaixo do tampo fora da mesa: ponto onde cruzou a altura de contato
+      if(p0.y>=kBallR && L.y<kBallR){
+        const float f=(p0.y-kBallR)/std::max(1e-5f,p0.y-L.y);
+        const float cx=p0.x+(L.x-p0.x)*f, cz=p0.z+(L.z-p0.z)*f;
+        const bool outW=std::fabs(cx)>kTableHalfW, outL=cz>kTableHalfL;
+        if(cz<=0.f && !outW){ /* sobre a propria mesa: espera o quique */ }
+        else if(cz<=0.f) resolveShot(c,ShotResult::Rede,now,NAN,NAN,c.netY);
+        else if(outL && (!outW || cz-kTableHalfL>=std::fabs(cx)-kTableHalfW))
+          resolveShot(c,ShotResult::Longa,now,cx,cz,c.netY);
+        else if(outW) resolveShot(c,ShotResult::Lateral,now,cx,cz,c.netY);
+        if(c.phase==Candidate::Idle) break;
+      }
+      // bateu na rede e voltou
+      if(v.z<-0.5f && c.maxZ<0.35f && L.z<0.35f){
+        resolveShot(c,ShotResult::Rede,now,NAN,NAN,std::isfinite(c.netY)?c.netY:c.yAtMaxZ);
+        break;
+      }
+      if(L.y<-0.8f) { resolveShot(c,ShotResult::Indeterminado,now); break; }
+      if(now-c.phaseStart>3.5) resolveShot(c,ShotResult::Indeterminado,now);
+      break;
+    }
+  }
+  if(c.phase!=Candidate::Idle && c.debugSamples<160 && c.shot<3){
+    ++c.debugSamples;
+    if(c.debugSamples%2==1)
+      LOGI("v0.6.0: amostra t%d fase=%d pos=(%.3f,%.3f,%.3f) v=(%.2f,%.2f,%.2f)",
+           c.shot+1,static_cast<int>(c.phase),L.x,L.y,L.z,v.x,v.y,v.z);
+  }
+  c.p1=L; c.t1=now; c.v=v; c.haveV=true;
+}
+
+// --- planilha (CSV local + JSON para o Google) ------------------------------
+static std::string fmtNum(float v,int decimals,bool comma){
+  if(!std::isfinite(v)) return "";
+  char buf[32]; std::snprintf(buf,sizeof(buf),"%.*f",decimals,static_cast<double>(v));
+  std::string s(buf);
+  if(comma) for(auto& ch:s) if(ch=='.') ch=',';
+  return s;
+}
+static std::string jsonNum(float v){ return std::isfinite(v)?fmtNum(v,1,false):"null"; }
+static std::string jsonStr(const std::string& s){
+  std::string o="\"";
+  for(char ch:s){
+    if(ch=='"'||ch=='\\'){ o.push_back('\\'); o.push_back(ch); }
+    else if(static_cast<unsigned char>(ch)<32) o.push_back(' ');
+    else o.push_back(ch);
+  }
+  return o+"\"";
+}
+static std::string safeName(const std::string& s){
+  std::string o;
+  for(char ch:s) o.push_back(std::isalnum(static_cast<unsigned char>(ch))||ch=='-'||ch=='_'?ch:'_');
+  return o.empty()?"P00":o;
+}
+struct RowCalc { float dx=NAN,dy=NAN,er=NAN,dxo=NAN,dyo=NAN,ero=NAN,netVsTop=NAN; };
+static RowCalc rowCalc(const ShotRecord& s){
+  RowCalc r; const float tx=targetXcm(s.index), ty=targetYcm();
+  if(std::isfinite(s.x)){ r.dx=s.x-tx; r.dy=s.y-ty; r.er=std::sqrt(r.dx*r.dx+r.dy*r.dy); }
+  if(std::isfinite(s.xo)){ r.dxo=s.xo-tx; r.dyo=s.yo-ty; r.ero=std::sqrt(r.dxo*r.dxo+r.dyo*r.dyo); }
+  if(std::isfinite(s.netH)) r.netVsTop=s.netH-kNetH*100.f;
+  return r;
+}
+static const char* kCsvHeader=
+  "Tentativa;Alvo;Lado;Resultado;Erro_total;X_cm;Y_cm;Alvo_X_cm;Alvo_Y_cm;dX_cm;dY_cm;"
+  "Erro_radial_cm;X_fora_cm;Y_fora_cm;Erro_radial_estendido_cm;Folga_sobre_rede_cm;Tempo_s\n";
+
+static std::string buildCsv(){
+  std::string csv=kCsvHeader;
+  for(const auto& s:trk.shots){
+    const RowCalc r=rowCalc(s);
+    csv+=std::to_string(s.index)+";"+targetLabel(s.index)+";"+
+         (shotTargetIsRight(s.index)?"Direita":"Esquerda")+";"+resultName(s.result)+";"+
+         (s.result==ShotResult::Indeterminado?"":(isTotalError(s.result)?"1":"0"))+";"+
+         fmtNum(s.x,1,true)+";"+fmtNum(s.y,1,true)+";"+
+         fmtNum(targetXcm(s.index),1,true)+";"+fmtNum(targetYcm(),1,true)+";"+
+         fmtNum(r.dx,1,true)+";"+fmtNum(r.dy,1,true)+";"+fmtNum(r.er,1,true)+";"+
+         fmtNum(s.xo,1,true)+";"+fmtNum(s.yo,1,true)+";"+fmtNum(r.ero,1,true)+";"+
+         fmtNum(r.netVsTop,1,true)+";"+fmtNum(s.t,2,true)+"\n";
+  }
+  return csv;
+}
+static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
+  std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
+    ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.0\",\"mao\":"+
+    jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
+    ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
+  bool first=true;
+  for(const auto& s:trk.shots){
+    const RowCalc r=rowCalc(s);
+    if(!first) j+=","; first=false;
+    j+="["+std::to_string(s.index)+","+jsonStr(targetLabel(s.index))+","+
+       jsonStr(shotTargetIsRight(s.index)?"Direita":"Esquerda")+","+jsonStr(resultName(s.result))+","+
+       (s.result==ShotResult::Indeterminado?"null":(isTotalError(s.result)?"1":"0"))+","+
+       jsonNum(s.x)+","+jsonNum(s.y)+","+jsonNum(targetXcm(s.index))+","+jsonNum(targetYcm())+","+
+       jsonNum(r.dx)+","+jsonNum(r.dy)+","+jsonNum(r.er)+","+jsonNum(s.xo)+","+jsonNum(s.yo)+","+
+       jsonNum(r.ero)+","+jsonNum(r.netVsTop)+","+fmtNum(s.t,2,false)+"]";
+  }
+  return j+"]}";
+}
+static int nextBlockNumber(){
+  if(g_dataDir.empty()) return 1;
+  const std::string path=g_dataDir+"/contador_"+safeName(g_cfg.participante)+".txt";
+  int n=std::atoi(readText(path).c_str())+1;
+  if(n<1) n=1;
+  writeText(path,std::to_string(n));
+  return n;
+}
+static void startUpload(const std::string& jsonPath);
+
+static void finishBlock(bool complete,const char* why){
+  if(!trk.blockActive) return;
+  trk.blockActive=false;
+  for(auto& c:trk.cands){ c.phase=Candidate::Idle; c.shot=-1; }
+  for(auto& s:trk.shots) if(s.result==ShotResult::Pendente) s.result=ShotResult::Indeterminado;
+  if(trk.shots.empty()){
+    LOGE("v0.6.0: bloco encerrado (%s) sem tentativas detectadas; nada salvo. "
+         "Envie este Logcat: ele lista os objetos candidatos a bola.",why);
+    return;
+  }
+  int hits=0,errs=0; for(const auto& s:trk.shots){ hits+=s.result==ShotResult::Acerto; errs+=isTotalError(s.result); }
+  LOGI("v0.6.0: bloco encerrado (%s): tentativas=%zu acertos=%d erros_totais=%d lancamentos=%d",
+       why,trk.shots.size(),hits,errs,trk.released);
+  if(g_dataDir.empty()) return;
+  const int block=nextBlockNumber();
+  char stamp[32]="", fileStamp[32]="";
+  std::time_t t=std::time(nullptr); std::tm tmv{};
+  localtime_r(&t,&tmv);
+  std::strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
+  std::strftime(fileStamp,sizeof(fileStamp),"%Y%m%d_%H%M%S",&tmv);
+  char blockTxt[16]; std::snprintf(blockTxt,sizeof(blockTxt),"%02d",block);
+  const std::string id=safeName(g_cfg.participante)+"_Bloco"+blockTxt+"_"+fileStamp;
+  const std::string csvPath=g_dataDir+"/csv/"+id+".csv";
+  const std::string jsonPath=g_dataDir+"/pendentes/"+id+".json";
+  const bool okCsv=writeText(csvPath,buildCsv());
+  const bool okJson=writeText(jsonPath,buildJson(id,block,stamp,complete));
+  LOGI("v0.6.0: CSV %s (%s); JSON %s",csvPath.c_str(),okCsv?"ok":"FALHOU",okJson?"ok":"FALHOU");
+  if(okJson) startUpload(jsonPath);
+}
+static void maybeFinishBlock(double now,const char* why){
+  if(!trk.blockActive) return;
+  bool anyOpen=false;
+  for(const auto& s:trk.shots) if(s.result==ShotResult::Pendente) anyOpen=true;
+  if(static_cast<int>(trk.shots.size())>=kSeriesLaunches && !anyOpen){ finishBlock(true,why); return; }
+  // Robo parou (30 liberados) e nao ha bola em jogo ha 5 s.
+  if(drill.state==DrillState::Finished && !anyOpen && now-trk.lastRelease>5.0)
+    finishBlock(static_cast<int>(trk.shots.size())>=kSeriesLaunches,"robo parado");
+}
+
+static void blockBegin(){
+  if(!trk.ready||!g_frame.valid) return;
+  if(trk.blockActive) return;
+  refreshTableFrame();
+  trk.blockActive=true; trk.shots.clear(); trk.released=0;
+  trk.blockStart=nowSeconds(); trk.lastRelease=-100; trk.lastShotStart=-100;
+  trk.releasePending=false;
+  for(auto& c:trk.cands){ c.phase=Candidate::Idle; c.shot=-1; c.havePrev=false; c.haveV=false; }
+  LOGI("v0.6.0: bloco iniciado; participante=%s",g_cfg.participante.c_str());
+}
+static void blockAbort(const char* why){
+  if(trk.blockActive) finishBlock(false,why);
+}
+
+// --- procura de objetos que podem ser a bola --------------------------------
+static std::string lowerStr(std::string s){ for(auto& ch:s) ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
+static void addCandidate(std::vector<Candidate>& out,std::vector<Candidate>& old,void* tr,const std::string& name){
+  if(!tr || out.size()>=40) return;
+  for(const auto& c:out) if(c.raw==tr) return;
+  for(auto& c:old) if(c.raw==tr && c.tr.h){ out.push_back(std::move(c)); c.tr.h=0; c.raw=nullptr; return; }
+  Candidate c; c.raw=tr; c.name=name; c.tr.set(tr);
+  out.push_back(std::move(c));
+}
+static void scanCandidates(){
+  auto& a=drill.api;
+  ++trk.scans;
+  std::vector<Candidate> old=std::move(trk.cands);
+  std::vector<Candidate> fresh;
+  std::string names;
+  if(trk.findObjects && trk.goType){
+    auto* arr=static_cast<Array*>(call1(a,trk.findObjects,nullptr,trk.goType));
+    if(arr && arr->max_length<60000){
+      for(uintptr_t i=0;i<arr->max_length;++i){
+        void* go=arr->items[i]; if(!go) continue;
+        const std::string n=unityNameAscii(a.call(trk.objGetName,go));
+        if(lowerStr(n).find("ball")==std::string::npos) continue;
+        void* tr=a.call(trk.goGetTransform,go);
+        const size_t before=fresh.size();
+        addCandidate(fresh,old,tr,n);
+        if(fresh.size()>before && names.size()<700) names+=n+" | ";
+      }
+    }
+  }
+  // Fisica: objetos com Rigidbody (a bola costuma ter um).
+  if(trk.findObjects && trk.rbType){
+    auto* arr=static_cast<Array*>(call1(a,trk.findObjects,nullptr,trk.rbType));
+    if(arr && arr->max_length<5000){
+      std::string rbNames;
+      for(uintptr_t i=0;i<arr->max_length;++i){
+        void* rb=arr->items[i]; if(!rb) continue;
+        void* go=a.call(trk.compGetGameObject,rb);
+        const std::string n=go?unityNameAscii(a.call(trk.objGetName,go)):"<sem nome>";
+        void* tr=a.call(trk.compGetTransform,rb);
+        const size_t before=fresh.size();
+        addCandidate(fresh,old,tr,"[RB] "+n);
+        if(fresh.size()>before && rbNames.size()<700) rbNames+=n+" | ";
+      }
+      if(!trk.rbLogged){ trk.rbLogged=true; LOGI("v0.6.0: Rigidbodies na cena: %s",rbNames.c_str()); }
+    }
+  }
+  for(auto& c:old) c.tr.reset();
+  trk.cands=std::move(fresh);
+  if(trk.namesLogged<4){
+    ++trk.namesLogged;
+    LOGI("v0.6.0: varredura %d: %zu candidatos com 'ball': %s",trk.scans,trk.cands.size(),names.c_str());
+  }
+}
+
+// --- envio ao Google (UnityWebRequest) --------------------------------------
+// Etapa 1: POST do JSON (o script cria a planilha).
+// Etapa 2: GET de confirmacao (?id=...): so marca como enviado se o Drive
+// confirmar que a planilha existe. Reenvios sao seguros: o script ignora ids
+// repetidos.
+static std::string urlEncode(const std::string& s){
+  static const char* hex="0123456789ABCDEF";
+  std::string o;
+  for(unsigned char ch:s){
+    if(std::isalnum(ch)||ch=='-'||ch=='_'||ch=='.'||ch=='~') o.push_back(static_cast<char>(ch));
+    else { o.push_back('%'); o.push_back(hex[ch>>4]); o.push_back(hex[ch&15]); }
+  }
+  return o;
+}
+static std::string pathBase(const std::string& p){ size_t s=p.find_last_of('/'); return s==std::string::npos?p:p.substr(s+1); }
+static std::string idFromPath(const std::string& p){
+  std::string b=pathBase(p);
+  return (b.size()>5 && b.compare(b.size()-5,5,".json")==0) ? b.substr(0,b.size()-5) : b;
+}
+static bool sendRequest(void* req,const char* what){
+  auto& a=drill.api;
+  if(!req){ LOGE("v0.6.0: falha ao criar requisicao (%s)",what); return false; }
+  if(trk.uwrSetTimeout){ int s=40; write1(a,trk.uwrSetTimeout,req,&s); }
+  trk.request.set(req);
+  a.call(trk.uwrSend,req);
+  trk.uploading=true; trk.uploadStart=nowSeconds();
+  return true;
+}
+static void startUpload(const std::string& jsonPath){
+  if(trk.uploading) return; // o proximo pendente sai quando este terminar
+  if(g_cfg.url.empty()||g_cfg.token.empty()){
+    LOGI("v0.6.0: url/token vazios no config.txt; planilha so no CSV local");
+    return;
+  }
+  if(!trk.uwrPut||!trk.uwrSend||!trk.uwrIsDone){
+    LOGE("v0.6.0: UnityWebRequest indisponivel; planilha so no CSV local"); return;
+  }
+  auto& a=drill.api;
+  const std::string body=readText(jsonPath);
+  if(body.empty()) return;
+  void* args[]={a.str_new(g_cfg.url.c_str()),a.str_new(body.c_str())};
+  void* req=a.call(trk.uwrPut,nullptr,args);
+  if(req && trk.uwrSetMethod) write1(a,trk.uwrSetMethod,req,a.str_new("POST"));
+  if(req && trk.uwrSetHeader){
+    void* h[]={a.str_new("Content-Type"),a.str_new("application/json")};
+    a.call(trk.uwrSetHeader,req,h);
+  }
+  trk.uploadFile=jsonPath; trk.uploadStage=1;
+  if(sendRequest(req,"POST")) LOGI("v0.6.0: enviando %s",pathBase(jsonPath).c_str());
+}
+static void startVerify(){
+  auto& a=drill.api;
+  if(!trk.uwrGet){ trk.uploadStage=0; return; }
+  const std::string sep=g_cfg.url.find('?')==std::string::npos?"?":"&";
+  const std::string url=g_cfg.url+sep+"id="+urlEncode(idFromPath(trk.uploadFile))+
+                        "&token="+urlEncode(g_cfg.token);
+  void* req=call1(a,trk.uwrGet,nullptr,a.str_new(url.c_str()));
+  trk.uploadStage=2;
+  if(!sendRequest(req,"GET")) trk.uploadStage=0;
+}
+static std::string oldestPending(){
+  if(g_dataDir.empty()) return {};
+  DIR* d=opendir((g_dataDir+"/pendentes").c_str());
+  if(!d) return {};
+  std::string best;
+  while(dirent* e=readdir(d)){
+    std::string n=e->d_name;
+    if(n.size()>5 && n.compare(n.size()-5,5,".json")==0 && (best.empty()||n<best)) best=n;
+  }
+  closedir(d);
+  return best.empty()?std::string():g_dataDir+"/pendentes/"+best;
+}
+static void pollUpload(double now){
+  auto& a=drill.api;
+  if(!trk.uploading){
+    if(now>=trk.nextPendingCheck){
+      trk.nextPendingCheck=now+60.0;
+      const std::string p=oldestPending();
+      if(!p.empty()) startUpload(p);
+    }
+    return;
+  }
+  void* req=trk.request.get();
+  bool done=false;
+  if(req){ void* b=a.call(trk.uwrIsDone,req); done=b && *static_cast<uint8_t*>(a.unbox(b))!=0; }
+  if(req && !done && now-trk.uploadStart<60.0) return;
+  long long code=0; std::string err,text;
+  if(req && trk.uwrCode){ void* b=a.call(trk.uwrCode,req); if(b) std::memcpy(&code,a.unbox(b),sizeof(code)); }
+  if(req && trk.uwrError) err=unityNameAscii(a.call(trk.uwrError,req));
+  if(req && trk.uwrGetDownload && trk.dlGetText){
+    void* dh=a.call(trk.uwrGetDownload,req);
+    if(dh) text=unityNameAscii(a.call(trk.dlGetText,dh));
+  }
+  if(req && trk.uwrDispose) a.call(trk.uwrDispose,req);
+  trk.request.reset();
+  trk.uploading=false;
+  const int stage=trk.uploadStage;
+  LOGI("v0.6.0: %s %s -> HTTP %lld resposta='%s' erro='%s'",
+       stage==1?"POST":"confirmacao",pathBase(trk.uploadFile).c_str(),code,text.c_str(),err.c_str());
+  if(stage==1){ startVerify(); if(trk.uploading) return; }
+  const bool ok=(stage==2 && code>=200 && code<300 && text.rfind("ok",0)==0);
+  trk.uploadStage=0;
+  if(ok){
+    std::rename(trk.uploadFile.c_str(),(g_dataDir+"/enviados/"+pathBase(trk.uploadFile)).c_str());
+    LOGI("v0.6.0: planilha confirmada no Drive: %s",idFromPath(trk.uploadFile).c_str());
+    trk.nextPendingCheck=now+1.0; // ha outro pendente? manda em seguida
+  } else {
+    LOGI("v0.6.0: %s continua pendente; nova tentativa em 60 s",pathBase(trk.uploadFile).c_str());
+    trk.nextPendingCheck=now+60.0;
+  }
+}
+
+// --- inicializacao e quadro a quadro ----------------------------------------
+static void logBallClasses(){
+  auto& a=drill.api;
+  if(!X.image_class_count||!X.image_get_class||!X.class_get_name) return;
+  size_t count=0; void* dom=a.domain_get(); if(!dom) return;
+  auto assemblies=a.get_assemblies(dom,&count);
+  std::string list; int n=0;
+  for(size_t i=0;assemblies && i<count;++i){
+    void* img=a.assembly_get_image(assemblies[i]); if(!img) continue;
+    const char* in=a.image_get_name(img);
+    if(!in || (std::strcmp(in,"Eleven.dll")!=0 && std::strcmp(in,"Assembly-CSharp.dll")!=0)) continue;
+    const size_t total=X.image_class_count(img);
+    for(size_t k=0;k<total && n<80;++k){
+      void* kl=X.image_get_class(img,k); if(!kl) continue;
+      const char* cn=X.class_get_name(kl); if(!cn) continue;
+      if(lowerStr(cn).find("ball")==std::string::npos) continue;
+      const char* ns=X.class_get_namespace?X.class_get_namespace(kl):"";
+      list+=std::string(ns?ns:"")+"."+cn+" | "; ++n;
+    }
+  }
+  LOGI("v0.6.0: classes com 'Ball' no jogo (%d): %s",n,list.c_str());
+}
+static void initTracker(){
+  auto& a=drill.api;
+  if(!a.init() || !X.init(a.handle)){ LOGE("v0.6.0: IL2CPP indisponivel para rastreio"); return; }
+  auto goClass=a.klass("UnityEngine.CoreModule.dll","UnityEngine","GameObject");
+  auto trClass=a.klass("UnityEngine.CoreModule.dll","UnityEngine","Transform");
+  auto objClass=a.klass("UnityEngine.CoreModule.dll","UnityEngine","Object");
+  auto compClass=a.klass("UnityEngine.CoreModule.dll","UnityEngine","Component");
+  auto rbClass=a.klass("UnityEngine.PhysicsModule.dll","UnityEngine","Rigidbody");
+  trk.getPosition=a.method(trClass,"get_position",0);
+  trk.getRotation=a.method(trClass,"get_rotation",0);
+  trk.objGetName=a.method(objClass,"get_name",0);
+  trk.goGetTransform=a.method(goClass,"get_transform",0);
+  trk.compGetTransform=a.method(compClass,"get_transform",0);
+  trk.compGetGameObject=a.method(compClass,"get_gameObject",0);
+  trk.findObjects=findMethodTyped(objClass,"FindObjectsOfType",{"System.Type"});
+  if(!trk.findObjects) trk.findObjects=a.method(objClass,"FindObjectsOfType",1);
+  if(goClass) trk.goType=a.type_get_object(a.class_get_type(goClass));
+  if(rbClass) trk.rbType=a.type_get_object(a.class_get_type(rbClass));
+  trk.ready=g_frame.valid && trk.getPosition && trk.getRotation && trk.objGetName &&
+            trk.goGetTransform && trk.findObjects && trk.goType;
+  LOGI("v0.6.0: rastreio %s (mesa=%s findObjects=%s rigidbody=%s)",
+       trk.ready?"pronto":"DESLIGADO",g_frame.valid?"ok":"sem alvo de referencia",
+       trk.findObjects?"ok":"nao",trk.rbType?"ok":"nao");
+  // UnityWebRequest
+  auto uwr=a.klass("UnityEngine.UnityWebRequestModule.dll","UnityEngine.Networking","UnityWebRequest");
+  auto dl=a.klass("UnityEngine.UnityWebRequestModule.dll","UnityEngine.Networking","DownloadHandler");
+  trk.uwrPut=findMethodTyped(uwr,"Put",{"System.String","System.String"});
+  trk.uwrSetMethod=findMethodTyped(uwr,"set_method",{"System.String"});
+  trk.uwrSetHeader=findMethodTyped(uwr,"SetRequestHeader",{"System.String","System.String"});
+  trk.uwrGet=findMethodTyped(uwr,"Get",{"System.String"});
+  trk.uwrSend=a.method(uwr,"SendWebRequest",0);
+  trk.uwrIsDone=a.method(uwr,"get_isDone",0);
+  trk.uwrCode=a.method(uwr,"get_responseCode",0);
+  trk.uwrError=a.method(uwr,"get_error",0);
+  trk.uwrDispose=a.method(uwr,"Dispose",0);
+  trk.uwrSetTimeout=a.method(uwr,"set_timeout",1);
+  trk.uwrGetDownload=a.method(uwr,"get_downloadHandler",0);
+  trk.dlGetText=a.method(dl,"get_text",0);
+  LOGI("v0.6.0: UnityWebRequest %s (Put=%s Get=%s Send=%s)",
+       (trk.uwrPut&&trk.uwrSend&&trk.uwrIsDone)?"pronto":"INDISPONIVEL",
+       trk.uwrPut?"ok":"nao",trk.uwrGet?"ok":"nao",trk.uwrSend?"ok":"nao");
+  logBallClasses();
+}
+static void noteLaunchReleased(){
+  if(!trk.blockActive) return;
+  const double now=nowSeconds();
+  trk.lastRelease=now; trk.releasePending=true; ++trk.released;
+  trk.scanAt1=now+0.05; trk.scanAt2=now+0.45;
+}
+static void trackerTick(void* self){
+  const double now=nowSeconds();
+  if(now-trk.lastTick<0.001) return; // varios BallLaunchers no mesmo quadro
+  trk.lastTick=now;
+  if(trk.ready || trk.uwrIsDone) pollUpload(now);
+  if(!trk.ready || !trk.blockActive) return;
+  if(drill.selection!=PresetSelection::Backhand30 || self!=drill.activeLauncher) return;
+  // Procura a bola logo apos cada lancamento liberado, se ela ainda nao apareceu.
+  const bool waiting=trk.releasePending && trk.lastShotStart<trk.lastRelease;
+  if(trk.scanAt1>0 && now>=trk.scanAt1){ trk.scanAt1=-1; if(waiting||trk.cands.empty()) scanCandidates(); }
+  if(trk.scanAt2>0 && now>=trk.scanAt2){ trk.scanAt2=-1; if(waiting) scanCandidates(); }
+  auto& a=drill.api;
+  for(auto& c:trk.cands){
+    void* tr=c.tr.get(); if(!tr) continue;
+    void* boxed=a.call(trk.getPosition,tr);
+    if(!boxed){ if(c.phase!=Candidate::Idle) resolveShot(c,ShotResult::Indeterminado,now); c.tr.reset(); continue; }
+    Vec3 w{}; std::memcpy(&w,a.unbox(boxed),sizeof(w));
+    if(!std::isfinite(w.x)||!std::isfinite(w.y)||!std::isfinite(w.z)) continue;
+    processSample(c,worldToTable(w),now);
+  }
+  maybeFinishBlock(now,"robo parado");
+}
+
 // Called only on the Unity thread. Polling at most once per second avoids
 // re-reading a configuration file for each rendered frame.
 static void refreshPreset(bool force=false) {
@@ -912,6 +1776,7 @@ static void refreshPreset(bool force=false) {
        path?path:"NAO ENCONTRADO");
   // Re-selection must start a fresh 15s countdown; do not affect the game
   // when the preset is different or the file is unavailable.
+  blockAbort("troca de exercicio");
   drill.activeLauncher=nullptr;
   drill.state=DrillState::Idle;
   drill.launches=0;
@@ -935,6 +1800,7 @@ static void hookedUpdate(void* self,const void* mi) {
   if(originalUpdate) originalUpdate(self,mi);
   // Retry until the headset's rendering camera is available.
   attachDisplayToCamera();
+  trackerTick(self); // v0.6.0: rastreio da bola e envio da planilha
   if(drill.selection!=PresetSelection::Backhand30 ||
      self!=drill.activeLauncher || drill.state==DrillState::Idle) return;
   if(drill.state==DrillState::Countdown){
@@ -947,6 +1813,7 @@ static void hookedUpdate(void* self,const void* mi) {
       drill.state=DrillState::Running;
       LOGI("Treino v0.4.0: contagem encerrada; visor oculto; lancamentos liberados");
       displayValue(-1);
+      blockBegin();
     }
   }
 }
@@ -978,10 +1845,12 @@ static void hookedLaunch(void* self,const void* mi) {
     drill.state=DrillState::Running;
     displayValue(-1); // Hide countdown even if a launch callback beats Update.
     LOGI("Treino v0.4.0: contagem concluida (chamada LaunchBall); visor oculto");
+    blockBegin();
   }
   if(drill.state==DrillState::Finished || drill.launches>=kSeriesLaunches) return;
   originalLaunchBall(self,mi); // Existing launcher retains its interval and ball settings.
   ++drill.launches;
+  noteLaunchReleased();
   LOGI("Treino v0.4.0: LaunchBall %d/30 (contador apenas interno)",drill.launches);
   // Do NOT render a ball counter: the display remains hidden during the drill.
   if(drill.launches>=kSeriesLaunches){
@@ -991,6 +1860,7 @@ static void hookedLaunch(void* self,const void* mi) {
 }
 static void resetSeries(void* self,const char* reason){
   if(self!=drill.activeLauncher) return;
+  blockAbort(reason);
   drill.activeLauncher=nullptr;
   drill.state=DrillState::Idle;
   drill.launches=0;
@@ -1073,6 +1943,7 @@ static void installTraining() {
     LOGE("Treino v0.3.2: sem evento de reset, escolha outro preset e volte para reiniciar");
   }
   LOGI("Treino v0.4.0: hooks prontos; HUD 15s apenas; 30 bolas controladas internamente");
+  initTracker();
   refreshPreset(true);
 }
 
@@ -1080,10 +1951,11 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.4.0 alvos preservados; visor apenas 15s; 30 bolas internas");
+  LOGI("setup: v0.6.0 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.4.0: alvos v0.2.6 inalterados; HUD 15s somente");
+  LOGI("late_load v0.6.0: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  loadConfig();
   createTargets();
   installTraining();
 }
