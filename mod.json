@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.6.2: botao B/Y ou religar o robo inicia nova serie de 15s + 30 bolas; log do mod salvo no Quest (ElevenTraining/log_mod.txt); planilha por bloco (CSV + Google Drive); alvos A/B.",
+  "description": "v0.6.3 (dados em ElevenDados, criada pelo jogo): botao B/Y ou religar o robo inicia nova serie de 15s + 30 bolas; log do mod salvo no Quest (ElevenTraining/log_mod.txt); planilha por bloco (CSV + Google Drive); alvos A/B.",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"

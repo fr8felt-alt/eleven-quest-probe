@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.6.2: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
+// Eleven Table Tennis / Quest 3 - v0.6.3: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -26,7 +26,7 @@
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.2", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.3", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 // v0.6.2: cada mensagem vai para o Logcat E para um arquivo no proprio Quest
 // (ElevenTraining/log_mod.txt), porque o buffer do Logcat e sobrescrito rapido.
@@ -505,7 +505,7 @@ static bool makeDirs(const std::string& path){
   struct stat st{};
   return ::stat(path.c_str(),&st)==0 && S_ISDIR(st.st_mode);
 }
-static bool fileExists(const std::string& p){ struct stat st{}; return ::stat(p.c_str(),&st)==0; }
+
 static bool writeText(const std::string& path,const std::string& text){
   std::ofstream f(path,std::ios::binary|std::ios::trunc);
   if(!f) return false;
@@ -543,36 +543,60 @@ static const char* kConfigTemplate =
   "# destro ou canhoto (canhoto espelha os alvos A e B)\n"
   "mao=destro\n";
 
+// v0.6.3: a pasta de dados e criada pelo PROPRIO jogo (ElevenDados). Pastas
+// criadas pelo ADB (ex.: ElevenTraining) ficam com outro dono e o jogo nao
+// consegue gravar nelas. O config.txt pode ficar em qualquer uma das duas.
+static bool canWriteIn(const std::string& dir){
+  const std::string probe=dir+"/.teste_escrita";
+  if(!writeText(probe,"ok")) return false;
+  std::remove(probe.c_str());
+  return true;
+}
 static void loadConfig(){
-  static const char* dirs[]={
-    "/sdcard/Android/data/quest.eleven.forfunlabs/files/ElevenTraining",
-    "/storage/emulated/0/Android/data/quest.eleven.forfunlabs/files/ElevenTraining"
+  static const char* bases[]={
+    "/sdcard/Android/data/quest.eleven.forfunlabs/files",
+    "/storage/emulated/0/Android/data/quest.eleven.forfunlabs/files"
   };
-  for(const char* d:dirs){
-    if(fileExists(std::string(d)+"/config.txt")){ g_dataDir=d; break; }
+  std::string cfgPath, report;
+  for(const char* b:bases){
+    for(const char* sub:{"/ElevenDados","/ElevenTraining"}){
+      const std::string d=std::string(b)+sub;
+      makeDirs(d);
+      const bool ok=canWriteIn(d);
+      report+=d+(ok?" (grava) | ":" (sem escrita) | ");
+      if(ok && g_dataDir.empty()) g_dataDir=d;
+    }
   }
-  if(g_dataDir.empty()){
-    for(const char* d:dirs){ if(makeDirs(d)){ g_dataDir=d; break; } }
+  for(const char* b:bases){
+    for(const char* sub:{"/ElevenDados/config.txt","/ElevenTraining/config.txt"}){
+      const std::string c=std::string(b)+sub;
+      if(cfgPath.empty() && !readText(c).empty()) cfgPath=c;
+    }
   }
-  if(g_dataDir.empty()){
-    LOGE("v0.6.0: pasta ElevenTraining nao pode ser criada; planilhas desligadas");
-    return;
+  if(!g_dataDir.empty()){
+    std::snprintf(g_logPath,sizeof(g_logPath),"%s/log_mod.txt",g_dataDir.c_str());
+    LOGI("===== Eleven Quest Training v0.6.3 iniciado =====");
+    makeDirs(g_dataDir+"/pendentes");
+    makeDirs(g_dataDir+"/enviados");
+    makeDirs(g_dataDir+"/csv");
   }
-  std::snprintf(g_logPath,sizeof(g_logPath),"%s/log_mod.txt",g_dataDir.c_str());
-  LOGI("===== Eleven Quest Training v0.6.2 iniciado =====");
-  makeDirs(g_dataDir+"/pendentes");
-  makeDirs(g_dataDir+"/enviados");
-  makeDirs(g_dataDir+"/csv");
-  const std::string cfgPath=g_dataDir+"/config.txt";
-  if(!fileExists(cfgPath)){
-    writeText(cfgPath,kConfigTemplate);
-    LOGI("v0.6.0: config.txt modelo criado em %s",cfgPath.c_str());
+  LOGI("v0.6.3: pastas: %s",report.c_str());
+  if(g_dataDir.empty())
+    LOGE("v0.6.3: NENHUMA pasta gravavel; planilhas desligadas (so Logcat)");
+  if(cfgPath.empty()){
+    if(!g_dataDir.empty()){
+      writeText(g_dataDir+"/config.txt",kConfigTemplate);
+      LOGE("v0.6.3: config.txt nao encontrado; modelo criado em %s/config.txt",g_dataDir.c_str());
+    }
+  } else {
+    parseConfig(readText(cfgPath));
   }
-  parseConfig(readText(cfgPath));
-  LOGI("v0.6.0: config participante=%s mao=%s url=%s token=%s pasta=%s",
+  LOGI("v0.6.3: config=%s participante=%s mao=%s url=%s token=%s dados=%s",
+       cfgPath.empty()?"NAO ENCONTRADO":cfgPath.c_str(),
        g_cfg.participante.c_str(),g_cfg.canhoto?"canhoto":"destro",
        g_cfg.url.empty()?"VAZIA (so CSV local)":"ok",
-       g_cfg.token.empty()?"vazio":"ok",g_dataDir.c_str());
+       g_cfg.token.empty()?"vazio":"ok",
+       g_dataDir.empty()?"NENHUMA":g_dataDir.c_str());
 }
 
 // Referencia da mesa para o rastreio: uma placa de alvo, filha da mesa, cuja
@@ -1458,7 +1482,7 @@ static std::string buildCsv(){
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.2\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.3\",\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
@@ -2110,10 +2134,10 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.2 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v0.6.3 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.2: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v0.6.3: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
   loadConfig();
   createTargets();
   installTraining();
