@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.6.4: 15s + 30 bolas + planilha em qualquer exercicio da Ball Machine (o jogo nao grava a selecao no JSON); envio ao Google por Get em partes; botao B/Y reinicia; log em ElevenDados/log_mod.txt.",
+  "description": "v0.6.5: corrige o referencial da bola (mesa fisica do jogo); nao reinicia bloco quando o Quest pausa; trajetoria apos a rebatida (velocidade, angulos, altura maxima, folga na rede, tempo de voo) + pontos para vista lateral; planilha por bloco no Drive; botao B/Y reinicia.",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"
