@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.6.1: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
+// Eleven Table Tennis / Quest 3 - v0.6.2: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <cstdarg>
 #include <initializer_list>
 #include <cctype>
 #include <cstdio>
@@ -25,10 +26,39 @@
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.1", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.2", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+// v0.6.2: cada mensagem vai para o Logcat E para um arquivo no proprio Quest
+// (ElevenTraining/log_mod.txt), porque o buffer do Logcat e sobrescrito rapido.
+static char g_logPath[256]="";
+static std::FILE* g_logFile=nullptr;
+static long g_logBytes=0;
+__attribute__((format(printf,2,3)))
+static void modLog(int prio,const char* fmt,...){
+  char msg[1024];
+  va_list ap; va_start(ap,fmt); std::vsnprintf(msg,sizeof(msg),fmt,ap); va_end(ap);
+  __android_log_print(prio,TAG,"%s",msg);
+  if(!g_logPath[0]) return;
+  if(!g_logFile){
+    g_logFile=std::fopen(g_logPath,"a");
+    if(!g_logFile){ g_logPath[0]=0; return; }
+    std::fseek(g_logFile,0,SEEK_END); g_logBytes=std::ftell(g_logFile);
+  }
+  if(g_logBytes>4*1024*1024){ // gira em 4 MB: guarda o anterior como log_mod_antigo.txt
+    std::fclose(g_logFile);
+    std::string old=std::string(g_logPath); std::string prev=old.substr(0,old.size()-4)+"_antigo.txt";
+    std::rename(old.c_str(),prev.c_str());
+    g_logFile=std::fopen(g_logPath,"w"); g_logBytes=0;
+    if(!g_logFile){ g_logPath[0]=0; return; }
+  }
+  std::time_t t=std::time(nullptr); std::tm tmv{}; localtime_r(&t,&tmv);
+  char ts[32]; std::strftime(ts,sizeof(ts),"%Y-%m-%d %H:%M:%S",&tmv);
+  int n=std::fprintf(g_logFile,"%s %s %s\n",ts,prio==ANDROID_LOG_ERROR?"E":"I",msg);
+  if(n>0) g_logBytes+=n;
+  std::fflush(g_logFile);
+}
+#define LOGI(...) modLog(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGE(...) modLog(ANDROID_LOG_ERROR, __VA_ARGS__)
 
 namespace {
 struct Vec3 { float x, y, z; };
@@ -528,6 +558,8 @@ static void loadConfig(){
     LOGE("v0.6.0: pasta ElevenTraining nao pode ser criada; planilhas desligadas");
     return;
   }
+  std::snprintf(g_logPath,sizeof(g_logPath),"%s/log_mod.txt",g_dataDir.c_str());
+  LOGI("===== Eleven Quest Training v0.6.2 iniciado =====");
   makeDirs(g_dataDir+"/pendentes");
   makeDirs(g_dataDir+"/enviados");
   makeDirs(g_dataDir+"/csv");
@@ -1426,7 +1458,7 @@ static std::string buildCsv(){
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.1\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.2\",\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
@@ -1493,7 +1525,11 @@ static void maybeFinishBlock(double now,const char* why){
 
 static void logBallClasses();
 static void blockBegin(){
-  if(!trk.ready||!g_frame.valid) return;
+  if(!trk.ready||!g_frame.valid){
+    LOGE("v0.6.2: bloco NAO iniciado: rastreio=%s mesa=%s (sem planilha neste bloco)",
+         trk.ready?"ok":"desligado",g_frame.valid?"ok":"sem referencia");
+    return;
+  }
   if(trk.blockActive) return;
   refreshTableFrame();
   trk.blockActive=true; trk.shots.clear(); trk.released=0;
@@ -1505,7 +1541,7 @@ static void blockBegin(){
   if(!classesLogged){ classesLogged=true; logBallClasses(); }
 }
 static void blockAbort(const char* why){
-  if(trk.blockActive) finishBlock(false,why);
+  if(trk.blockActive) finishBlock(static_cast<int>(trk.shots.size())>=kSeriesLaunches,why);
 }
 
 // --- procura de objetos que podem ser a bola --------------------------------
@@ -1756,6 +1792,13 @@ static void trackerTick(void* self){
   const bool waiting=trk.releasePending && trk.lastShotStart<trk.lastRelease;
   if(trk.scanAt1>0 && now>=trk.scanAt1){ trk.scanAt1=-1; if(waiting||trk.cands.empty()) scanCandidates(); }
   if(trk.scanAt2>0 && now>=trk.scanAt2){ trk.scanAt2=-1; if(waiting) scanCandidates(); }
+  static double lastStatus=-100;
+  if(now-lastStatus>10.0){
+    lastStatus=now;
+    int open=0; for(const auto& s:trk.shots) open+=(s.result==ShotResult::Pendente);
+    LOGI("v0.6.2: status bloco: candidatos=%zu tentativas=%zu abertas=%d liberadas=%d varreduras=%d",
+         trk.cands.size(),trk.shots.size(),open,trk.released,trk.scans);
+  }
   auto& a=drill.api;
   for(auto& c:trk.cands){
     void* tr=c.tr.get(); if(!tr) continue;
@@ -1798,6 +1841,99 @@ static int countdownRemaining() {
   const auto elapsed=std::chrono::duration_cast<seconds>(SteadyClock::now()-drill.startTime).count();
   return std::clamp(static_cast<int>(std::ceil(kCountdownSeconds-elapsed)),0,kCountdownSeconds);
 }
+// ============================================================================
+// v0.6.2: reinicio de serie sem precisar desativar o mod.
+//  1) Botao B (controle direito) ou Y (esquerdo): nova serie na hora.
+//  2) Desligar e religar o robo: pausa nas chamadas de LaunchBall = nova serie.
+// O bloco em andamento e salvo (planilha) antes de reiniciar.
+// ============================================================================
+struct RestartInput {
+  bool inited=false;
+  void* ovrGetDown{};        // OVRInput.GetDown(RawButton, Controller)
+  void* legacyGetKeyDown{};  // UnityEngine.Input.GetKeyDown(KeyCode)
+  bool ovrBroken=false, legacyBroken=false;
+  double lastPress=-10;
+};
+static RestartInput g_in;
+static double g_lastLaunchCall=-1;
+
+static void* findOvrGetDown(void* klass){
+  if(!klass||!X.class_get_methods||!X.method_get_name||!X.method_param_count||
+     !X.method_get_param||!X.type_get_name) return nullptr;
+  void* iter=nullptr;
+  while(void* m=X.class_get_methods(klass,&iter)){
+    const char* n=X.method_get_name(m);
+    if(!n||std::strcmp(n,"GetDown")!=0||X.method_param_count(m)!=2) continue;
+    char* p0=X.type_get_name(X.method_get_param(m,0));
+    char* p1=X.type_get_name(X.method_get_param(m,1));
+    const bool ok=p0&&p1&&std::strstr(p0,"RawButton")&&std::strstr(p1,"Controller");
+    if(p0&&X.il2cpp_free) X.il2cpp_free(p0);
+    if(p1&&X.il2cpp_free) X.il2cpp_free(p1);
+    if(ok) return m;
+  }
+  return nullptr;
+}
+static void initRestartInput(){
+  g_in.inited=true;
+  auto& a=drill.api;
+  if(!X.init(a.handle)) return;
+  static const char* images[]={"Oculus.VR.dll","Assembly-CSharp.dll",
+                               "Assembly-CSharp-firstpass.dll","Eleven.dll"};
+  for(const char* img:images){
+    void* k=a.klass(img,"","OVRInput");
+    if(k && (g_in.ovrGetDown=findOvrGetDown(k))) break;
+  }
+  void* input=a.klass("UnityEngine.InputLegacyModule.dll","UnityEngine","Input");
+  g_in.legacyGetKeyDown=findMethodTyped(input,"GetKeyDown",{"UnityEngine.KeyCode"});
+  LOGI("v0.6.2: botao de reinicio: OVRInput=%s Input.GetKeyDown=%s",
+       g_in.ovrGetDown?"ok":"nao",g_in.legacyGetKeyDown?"ok":"nao");
+}
+static bool callBool(void* m,void** args,bool& broken,const char* what){
+  void* ex=nullptr;
+  void* r=drill.api.invoke(m,nullptr,args,&ex);
+  if(ex){ broken=true; LOGE("v0.6.2: %s indisponivel neste jogo; desligado",what); return false; }
+  return r && *static_cast<uint8_t*>(drill.api.unbox(r))!=0;
+}
+static const char* restartButtonDown(){
+  if(g_in.ovrGetDown && !g_in.ovrBroken){
+    int b=0x2, rTouch=0x2;     // OVRInput.RawButton.B, Controller.RTouch
+    void* argsB[]={&b,&rTouch};
+    if(callBool(g_in.ovrGetDown,argsB,g_in.ovrBroken,"OVRInput")) return "B";
+    int y=0x200, lTouch=0x1;   // OVRInput.RawButton.Y, Controller.LTouch
+    void* argsY[]={&y,&lTouch};
+    if(!g_in.ovrBroken && callBool(g_in.ovrGetDown,argsY,g_in.ovrBroken,"OVRInput")) return "Y";
+  }
+  if(g_in.legacyGetKeyDown && !g_in.legacyBroken){
+    int kB=331;                // KeyCode.JoystickButton1 = B no Touch direito
+    void* argsB[]={&kB};
+    if(callBool(g_in.legacyGetKeyDown,argsB,g_in.legacyBroken,"Input.GetKeyDown")) return "B";
+    int kY=333;                // KeyCode.JoystickButton3 = Y no Touch esquerdo
+    void* argsY[]={&kY};
+    if(!g_in.legacyBroken && callBool(g_in.legacyGetKeyDown,argsY,g_in.legacyBroken,"Input.GetKeyDown")) return "Y";
+  }
+  return nullptr;
+}
+static void startNewSeries(const char* reason){
+  blockAbort(reason);              // salva a planilha do bloco que estava aberto
+  drill.activeLauncher=nullptr;    // proxima tentativa do robo comeca os 15 s
+  drill.state=DrillState::Idle;
+  drill.launches=0;
+  drill.printedSecond=-2;
+  displayValue(-1);
+  LOGI("v0.6.2: nova serie (%s): a proxima tentativa do robo inicia a contagem de 15 s",reason);
+}
+static void pollRestartButton(){
+  if(!g_in.inited) initRestartInput();
+  if(drill.selection!=PresetSelection::Backhand30) return;
+  const char* which=restartButtonDown();
+  if(!which) return;
+  const double now=nowSeconds();
+  if(now-g_in.lastPress<1.0) return;   // evita duplo clique
+  g_in.lastPress=now;
+  LOGI("v0.6.2: botao %s apertado",which);
+  startNewSeries(which[0]=='B'?"botao B":"botao Y");
+}
+
 static void hookedUpdate(void* self,const void* mi) {
   // Required diagnostic: verifies that the hook is invoked during gameplay.
   ++drill.updatesSeen;
@@ -1808,6 +1944,8 @@ static void hookedUpdate(void* self,const void* mi) {
   if(originalUpdate) originalUpdate(self,mi);
   // Retry until the headset's rendering camera is available.
   attachDisplayToCamera();
+  static double lastButtonPoll=-1;
+  { const double t=nowSeconds(); if(t-lastButtonPoll>0.001){ lastButtonPoll=t; pollRestartButton(); } }
   trackerTick(self); // v0.6.0: rastreio da bola e envio da planilha
   if(drill.selection!=PresetSelection::Backhand30 ||
      self!=drill.activeLauncher || drill.state==DrillState::Idle) return;
@@ -1837,6 +1975,19 @@ static void hookedLaunch(void* self,const void* mi) {
   if(drill.selection!=PresetSelection::Backhand30) {
     originalLaunchBall(self,mi);
     return;
+  }
+  // v0.6.2: robo desligado e religado = pausa nas chamadas. Comeca nova serie.
+  {
+    const double t=nowSeconds();
+    const double gap=g_lastLaunchCall<0?0.0:t-g_lastLaunchCall;
+    g_lastLaunchCall=t;
+    const bool restart=(drill.state==DrillState::Finished && gap>3.0) ||
+                       (drill.state==DrillState::Countdown && gap>3.0) ||
+                       (drill.state==DrillState::Running && gap>8.0);
+    if(restart){
+      char why[64]; std::snprintf(why,sizeof(why),"robo religado apos %.1f s",gap);
+      startNewSeries(why);
+    }
   }
   if(drill.state==DrillState::Idle || drill.activeLauncher!=self){
     drill.activeLauncher=self;
@@ -1959,10 +2110,10 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.1 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v0.6.2 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.1: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v0.6.2: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
   loadConfig();
   createTargets();
   installTraining();
