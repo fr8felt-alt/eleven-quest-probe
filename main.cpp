@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.6.3: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
+// Eleven Table Tennis / Quest 3 - v0.6.4: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -26,7 +26,7 @@
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.3", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.4", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 // v0.6.2: cada mensagem vai para o Logcat E para um arquivo no proprio Quest
 // (ElevenTraining/log_mod.txt), porque o buffer do Logcat e sobrescrito rapido.
@@ -484,6 +484,7 @@ struct Config {
   std::string token;
   std::string participante="P00";
   bool canhoto=false;
+  bool qualquerExercicio=true; // v0.6.4: o Eleven nao grava a selecao no JSON na hora
 };
 static Config g_cfg;
 static std::string g_dataDir;
@@ -530,6 +531,7 @@ static void parseConfig(const std::string& text){
     else if(k=="token") g_cfg.token=v;
     else if(k=="participante" && !v.empty()) g_cfg.participante=v;
     else if(k=="mao") g_cfg.canhoto=(v=="canhoto"||v=="Canhoto"||v=="CANHOTO");
+    else if(k=="exercicio") g_cfg.qualquerExercicio=!(v=="bh30"||v=="BH30"||v=="BH30C0");
   }
 }
 static const char* kConfigTemplate =
@@ -541,7 +543,10 @@ static const char* kConfigTemplate =
   "# Identificacao do participante (vai no nome da planilha)\n"
   "participante=P01\n"
   "# destro ou canhoto (canhoto espelha os alvos A e B)\n"
-  "mao=destro\n";
+  "mao=destro\n"
+  "# qualquer = 15 s + 30 bolas + planilha em qualquer exercicio da Ball Machine\n"
+  "# bh30 = so quando o JSON marcar o Backhand 30 Bolas como ativo\n"
+  "exercicio=qualquer\n";
 
 // v0.6.3: a pasta de dados e criada pelo PROPRIO jogo (ElevenDados). Pastas
 // criadas pelo ADB (ex.: ElevenTraining) ficam com outro dono e o jogo nao
@@ -575,7 +580,7 @@ static void loadConfig(){
   }
   if(!g_dataDir.empty()){
     std::snprintf(g_logPath,sizeof(g_logPath),"%s/log_mod.txt",g_dataDir.c_str());
-    LOGI("===== Eleven Quest Training v0.6.3 iniciado =====");
+    LOGI("===== Eleven Quest Training v0.6.4 iniciado =====");
     makeDirs(g_dataDir+"/pendentes");
     makeDirs(g_dataDir+"/enviados");
     makeDirs(g_dataDir+"/csv");
@@ -591,9 +596,10 @@ static void loadConfig(){
   } else {
     parseConfig(readText(cfgPath));
   }
-  LOGI("v0.6.3: config=%s participante=%s mao=%s url=%s token=%s dados=%s",
+  LOGI("v0.6.4: config=%s participante=%s mao=%s exercicio=%s url=%s token=%s dados=%s",
        cfgPath.empty()?"NAO ENCONTRADO":cfgPath.c_str(),
        g_cfg.participante.c_str(),g_cfg.canhoto?"canhoto":"destro",
+       g_cfg.qualquerExercicio?"qualquer":"bh30",
        g_cfg.url.empty()?"VAZIA (so CSV local)":"ok",
        g_cfg.token.empty()?"vazio":"ok",
        g_dataDir.empty()?"NENHUMA":g_dataDir.c_str());
@@ -887,6 +893,35 @@ static PresetSelection selectionFromJson(const std::string& json) {
   return nActive==1 ? PresetSelection::Backhand30 : PresetSelection::Other;
 }
 
+// v0.6.4: diagnostico - quais presets estao marcados como ativos no JSON.
+static std::string g_presetInfo;
+static std::string presetSummary(const std::string& json){
+  std::string list; int n=0; size_t pos=0;
+  while((pos=json.find("\"isActive\"",pos))!=std::string::npos){
+    if(boolTrueAt(json,pos,json.size())){
+      // sobe ate a chave do objeto que contem este isActive
+      int depth=0; size_t i=pos; std::string key="?";
+      while(i>0){
+        --i;
+        if(json[i]=='}') ++depth;
+        else if(json[i]=='{'){
+          if(depth==0){
+            size_t q2=json.rfind('"',i); size_t q1=q2==std::string::npos||q2==0?std::string::npos:json.rfind('"',q2-1);
+            if(q1!=std::string::npos) key=json.substr(q1+1,q2-q1-1);
+            break;
+          }
+          --depth;
+        }
+      }
+      if(n<8) list+=(n?",":"")+key;
+      ++n;
+    }
+    pos+=10;
+  }
+  const bool hasBH=json.find("\"BH30C0\"")!=std::string::npos;
+  return "ativos="+std::to_string(n)+" ["+list+"] BH30C0="+(hasBH?"existe":"NAO EXISTE")+
+         " tamanho="+std::to_string(json.size());
+}
 static PresetSelection readPresetFromFile(const char** usedPath) {
   static const char* paths[]={
     "/sdcard/Android/data/quest.eleven.forfunlabs/settings/BallLauncherSettings.json",
@@ -901,18 +936,23 @@ static PresetSelection readPresetFromFile(const char** usedPath) {
     if(!file) continue;
     std::string json((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
     if(usedPath) *usedPath=path;
-    if(json.empty() || json.size()>1024*1024) return PresetSelection::Unavailable;
+    if(json.empty() || json.size()>1024*1024){ g_presetInfo="arquivo vazio/grande"; return PresetSelection::Unavailable; }
+    g_presetInfo=presetSummary(json);
     return selectionFromJson(json);
   }
   return PresetSelection::Unavailable;
 }
 
+static bool drillEnabled();
 static const char* selectionName(PresetSelection s) {
   switch(s){
     case PresetSelection::Backhand30: return "Backhand 30 Bolas";
     case PresetSelection::Other: return "outro exercicio";
     default: return "JSON indisponivel";
   }
+}
+static bool drillEnabled(){
+  return drill.selection==PresetSelection::Backhand30 || g_cfg.qualquerExercicio;
 }
 
 // Segments: top, top-left, top-right, middle, bottom-left, bottom-right, bottom.
@@ -1249,6 +1289,7 @@ struct Tracker {
   void* uwrSetTimeout{}; void* uwrGetDownload{}; void* dlGetText{};
   Pinned request; bool uploading=false; double uploadStart=0;
   std::string uploadFile; int uploadStage=0; double nextPendingCheck=20.0;
+  std::vector<std::string> chunks; size_t chunkIndex=0;
   void* uwrGet{};
 };
 static Tracker trk;
@@ -1482,7 +1523,7 @@ static std::string buildCsv(){
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.3\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.4\",\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
@@ -1650,27 +1691,37 @@ static bool sendRequest(void* req,const char* what){
   trk.uploading=true; trk.uploadStart=nowSeconds();
   return true;
 }
+// v0.6.4: o Unity do Eleven removeu UnityWebRequest.Put/Post (codigo nao usado
+// pelo jogo e apagado no build). O envio usa so Get: o JSON vai em pedacos
+// (?id=&part=&total=&data=), e o script remonta e cria a planilha no ultimo.
+static constexpr size_t kChunkBytes=900;
+static void sendCurrentChunk(){
+  auto& a=drill.api;
+  const std::string sep=g_cfg.url.find('?')==std::string::npos?"?":"&";
+  const std::string url=g_cfg.url+sep+"id="+urlEncode(idFromPath(trk.uploadFile))+
+    "&part="+std::to_string(trk.chunkIndex)+"&total="+std::to_string(trk.chunks.size())+
+    "&token="+urlEncode(g_cfg.token)+"&data="+urlEncode(trk.chunks[trk.chunkIndex]);
+  void* req=call1(a,trk.uwrGet,nullptr,a.str_new(url.c_str()));
+  trk.uploadStage=1;
+  if(!sendRequest(req,"GET parte")) trk.uploadStage=0;
+}
 static void startUpload(const std::string& jsonPath){
   if(trk.uploading) return; // o proximo pendente sai quando este terminar
   if(g_cfg.url.empty()||g_cfg.token.empty()){
-    LOGI("v0.6.0: url/token vazios no config.txt; planilha so no CSV local");
+    LOGI("v0.6.4: url/token vazios no config.txt; planilha so no CSV local");
     return;
   }
-  if(!trk.uwrPut||!trk.uwrSend||!trk.uwrIsDone){
-    LOGE("v0.6.0: UnityWebRequest indisponivel; planilha so no CSV local"); return;
+  if(!trk.uwrGet||!trk.uwrSend||!trk.uwrIsDone){
+    LOGE("v0.6.4: UnityWebRequest.Get indisponivel; planilha so no CSV local"); return;
   }
-  auto& a=drill.api;
   const std::string body=readText(jsonPath);
   if(body.empty()) return;
-  void* args[]={a.str_new(g_cfg.url.c_str()),a.str_new(body.c_str())};
-  void* req=a.call(trk.uwrPut,nullptr,args);
-  if(req && trk.uwrSetMethod) write1(a,trk.uwrSetMethod,req,a.str_new("POST"));
-  if(req && trk.uwrSetHeader){
-    void* h[]={a.str_new("Content-Type"),a.str_new("application/json")};
-    a.call(trk.uwrSetHeader,req,h);
-  }
-  trk.uploadFile=jsonPath; trk.uploadStage=1;
-  if(sendRequest(req,"POST")) LOGI("v0.6.0: enviando %s",pathBase(jsonPath).c_str());
+  trk.chunks.clear();
+  for(size_t i=0;i<body.size();i+=kChunkBytes) trk.chunks.push_back(body.substr(i,kChunkBytes));
+  trk.chunkIndex=0;
+  trk.uploadFile=jsonPath;
+  LOGI("v0.6.4: enviando %s em %zu partes",pathBase(jsonPath).c_str(),trk.chunks.size());
+  sendCurrentChunk();
 }
 static void startVerify(){
   auto& a=drill.api;
@@ -1719,9 +1770,18 @@ static void pollUpload(double now){
   trk.request.reset();
   trk.uploading=false;
   const int stage=trk.uploadStage;
-  LOGI("v0.6.0: %s %s -> HTTP %lld resposta='%s' erro='%s'",
-       stage==1?"POST":"confirmacao",pathBase(trk.uploadFile).c_str(),code,text.c_str(),err.c_str());
-  if(stage==1){ startVerify(); if(trk.uploading) return; }
+  LOGI("v0.6.4: %s %s parte %zu/%zu -> HTTP %lld resposta='%s' erro='%s'",
+       stage==1?"envio":"confirmacao",pathBase(trk.uploadFile).c_str(),
+       trk.chunkIndex+1,trk.chunks.size(),code,text.c_str(),err.c_str());
+  if(stage==1){
+    const bool partOk=code>=200 && code<300 &&
+                      (text.rfind("parte",0)==0 || text.rfind("ok",0)==0);
+    if(partOk && trk.chunkIndex+1<trk.chunks.size()){
+      ++trk.chunkIndex; sendCurrentChunk(); if(trk.uploading) return;
+    } else if(partOk){
+      startVerify(); if(trk.uploading) return;
+    }
+  }
   const bool ok=(stage==2 && code>=200 && code<300 && text.rfind("ok",0)==0);
   trk.uploadStage=0;
   if(ok){
@@ -1795,7 +1855,7 @@ static void initTracker(){
   trk.uwrGetDownload=a.method(uwr,"get_downloadHandler",0);
   trk.dlGetText=a.method(dl,"get_text",0);
   LOGI("v0.6.0: UnityWebRequest %s (Put=%s Get=%s Send=%s)",
-       (trk.uwrPut&&trk.uwrSend&&trk.uwrIsDone)?"pronto":"INDISPONIVEL",
+       (trk.uwrGet&&trk.uwrSend&&trk.uwrIsDone)?"pronto (envio por Get em partes)":"INDISPONIVEL",
        trk.uwrPut?"ok":"nao",trk.uwrGet?"ok":"nao",trk.uwrSend?"ok":"nao");
   // v0.6.1: a lista de classes "Ball" sai no inicio do primeiro bloco, nao ao abrir o jogo.
 }
@@ -1811,7 +1871,7 @@ static void trackerTick(void* self){
   trk.lastTick=now;
   if(trk.ready || trk.uwrIsDone) pollUpload(now);
   if(!trk.ready || !trk.blockActive) return;
-  if(drill.selection!=PresetSelection::Backhand30 || self!=drill.activeLauncher) return;
+  if(!drillEnabled() || self!=drill.activeLauncher) return;
   // Procura a bola logo apos cada lancamento liberado, se ela ainda nao apareceu.
   const bool waiting=trk.releasePending && trk.lastShotStart<trk.lastRelease;
   if(trk.scanAt1>0 && now>=trk.scanAt1){ trk.scanAt1=-1; if(waiting||trk.cands.empty()) scanCandidates(); }
@@ -1846,9 +1906,12 @@ static void refreshPreset(bool force=false) {
   PresetSelection selected=readPresetFromFile(&path);
   if(drill.selectionLogged && selected==drill.selection) return;
   drill.selectionLogged=true;
-  LOGI("Treino v0.3.2: preset detectado: %s -> %s; arquivo=%s",
+  LOGI("Treino v0.3.2: preset detectado: %s -> %s; arquivo=%s; %s",
        selectionName(drill.selection),selectionName(selected),
-       path?path:"NAO ENCONTRADO");
+       path?path:"NAO ENCONTRADO",g_presetInfo.c_str());
+  // v0.6.4: no modo "qualquer exercicio" o JSON nao decide nada; uma gravacao
+  // do arquivo pelo jogo nao pode zerar a serie no meio.
+  if(g_cfg.qualquerExercicio){ drill.selection=selected; return; }
   // Re-selection must start a fresh 15s countdown; do not affect the game
   // when the preset is different or the file is unavailable.
   blockAbort("troca de exercicio");
@@ -1948,7 +2011,7 @@ static void startNewSeries(const char* reason){
 }
 static void pollRestartButton(){
   if(!g_in.inited) initRestartInput();
-  if(drill.selection!=PresetSelection::Backhand30) return;
+  if(!drillEnabled()) return;
   const char* which=restartButtonDown();
   if(!which) return;
   const double now=nowSeconds();
@@ -1971,7 +2034,7 @@ static void hookedUpdate(void* self,const void* mi) {
   static double lastButtonPoll=-1;
   { const double t=nowSeconds(); if(t-lastButtonPoll>0.001){ lastButtonPoll=t; pollRestartButton(); } }
   trackerTick(self); // v0.6.0: rastreio da bola e envio da planilha
-  if(drill.selection!=PresetSelection::Backhand30 ||
+  if(!drillEnabled() ||
      self!=drill.activeLauncher || drill.state==DrillState::Idle) return;
   if(drill.state==DrillState::Countdown){
     int left=countdownRemaining();
@@ -1996,7 +2059,7 @@ static void hookedLaunch(void* self,const void* mi) {
          static_cast<unsigned long long>(drill.launchesSeen),
          selectionName(drill.selection));
   // Never block balls in any other preset, including when the JSON is absent.
-  if(drill.selection!=PresetSelection::Backhand30) {
+  if(!drillEnabled()) {
     originalLaunchBall(self,mi);
     return;
   }
@@ -2088,6 +2151,27 @@ static void installTraining() {
   auto launcher=a.klass("Eleven.dll","ELEVEN","BallLauncher");
   if(!launcher) launcher=a.klass("Assembly-CSharp.dll","ELEVEN","BallLauncher");
   if(!launcher){LOGE("Treino v0.3: ELEVEN.BallLauncher nao encontrado");return;}
+  // v0.6.4: registra os campos do BallLauncher (para identificar o exercicio
+  // atual pela memoria do jogo numa versao futura).
+  {
+    using GetFields=void*(*)(void*,void**);
+    using FieldName=const char*(*)(void*);
+    using FieldType=const void*(*)(void*);
+    auto gf=reinterpret_cast<GetFields>(dlsym(a.handle,"il2cpp_class_get_fields"));
+    auto fn=reinterpret_cast<FieldName>(dlsym(a.handle,"il2cpp_field_get_name"));
+    auto ft=reinterpret_cast<FieldType>(dlsym(a.handle,"il2cpp_field_get_type"));
+    X.init(a.handle);
+    if(gf&&fn&&ft&&X.type_get_name){
+      std::string list; void* it=nullptr; int n=0;
+      while(void* f=gf(launcher,&it)){
+        char* tn=X.type_get_name(ft(f));
+        if(list.size()<900) list+=std::string(fn(f))+":"+(tn?tn:"?")+" | ";
+        if(tn&&X.il2cpp_free) X.il2cpp_free(tn);
+        ++n;
+      }
+      LOGI("v0.6.4: campos do BallLauncher (%d): %s",n,list.c_str());
+    }
+  }
   auto update=methodPointer(a,launcher,"Update");
   auto launch=methodPointer(a,launcher,"LaunchBall");
   auto disable=methodPointer(a,launcher,"OnDisable",false);
@@ -2134,10 +2218,10 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.3 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v0.6.4 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.3: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v0.6.4: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
   loadConfig();
   createTargets();
   installTraining();
