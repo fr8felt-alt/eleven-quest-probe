@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.6.5: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
+// Eleven Table Tennis / Quest 3 - v0.6.6: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -27,7 +27,7 @@
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.5", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.6", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 // v0.6.2: cada mensagem vai para o Logcat E para um arquivo no proprio Quest
 // (ElevenTraining/log_mod.txt), porque o buffer do Logcat e sobrescrito rapido.
@@ -581,7 +581,7 @@ static void loadConfig(){
   }
   if(!g_dataDir.empty()){
     std::snprintf(g_logPath,sizeof(g_logPath),"%s/log_mod.txt",g_dataDir.c_str());
-    LOGI("===== Eleven Quest Training v0.6.5 iniciado =====");
+    LOGI("===== Eleven Quest Training v0.6.6 iniciado =====");
     makeDirs(g_dataDir+"/pendentes");
     makeDirs(g_dataDir+"/enviados");
     makeDirs(g_dataDir+"/csv");
@@ -828,6 +828,8 @@ struct Drill {
   SteadyClock::time_point lastHudAttempt{};
   uint32_t hudAttempts{0};
   bool hudBound{false};
+  bool displayNeedsRebuild{false}; // v0.6.6: visor destruido ao sair da Ball Machine
+  SteadyClock::time_point lastRebuild{};
 } ;
 static Drill drill;
 static LauncherFn originalUpdate = nullptr;
@@ -997,6 +999,13 @@ static void displayValue(int value) {
     }
   }
   if(errors==0) drill.shown=value;
+  if(errors>=14){
+    // v0.6.6: os segmentos foram destruidos junto com a camera (saida da Ball
+    // Machine). Recria o visor na proxima vez que o robo estiver ativo.
+    drill.displayReady=false; drill.hudBound=false; drill.displayNeedsRebuild=true;
+    LOGI("v0.6.6: visor perdido (cena trocada); sera recriado ao voltar");
+    return;
+  }
   LOGI("Treino v0.4.0: visor valor=%d segmentos_ligados=%d erros=%d modo=%s hud=%s",
        value,enabledCount,errors,drill.setRendererEnabled?"Renderer":"SetActive-fallback",
        drill.hudBound?"camera":"mesa");
@@ -1254,14 +1263,10 @@ struct ShotRecord {
   float xo=NAN,yo=NAN;               // cm: onde cruzou a altura da mesa (bola fora)
   float netH=NAN;                    // cm: altura da bola sobre a mesa ao chegar na rede
   float t=0.f;                       // s desde o inicio do bloco
-  // v0.6.5: trajetoria apos a rebatida (equivale a camera lateral)
-  float velKmh=NAN;                  // velocidade logo apos a rebatida
-  float angVert=NAN;                 // angulo vertical de saida (graus, + para cima)
-  float direcao=NAN;                 // direcao horizontal (graus, + para a direita de quem joga)
-  float hContato=NAN, yContato=NAN;  // cm: altura sobre a mesa e profundidade (Y) na rebatida
-  float hMax=NAN, yHMax=NAN;         // cm: altura maxima e onde ela ocorreu (Y)
-  float tVoo=NAN;                    // s: da rebatida ao quique/queda
-  std::vector<std::array<int16_t,4>> traj; // pontos: t(cs), X(cm), Y(cm), H(cm)
+  // v0.6.6: so tres medidas da trajetoria
+  float velMedKmh=NAN;               // velocidade media da raquete ao quique/queda
+  float hMax=NAN;                    // cm: altura maxima sobre a mesa
+  float xContato=NAN, yContato=NAN, hContato=NAN; // cm: ponto de contato com a raquete
 };
 
 struct Candidate {
@@ -1283,6 +1288,7 @@ struct Candidate {
   float incomingMinY=1e9f;           // menor altura (mundo) da bola do robo do lado do jogador
   int shotsStarted=0;
   double hitTime=0;
+  Vec3 contact{};                    // ponto de contato com a raquete (mesa, m)
   std::vector<std::pair<float,Vec3>> path; // (t desde a rebatida, posicao na mesa)
 };
 
@@ -1375,39 +1381,25 @@ static void resolveShot(Candidate& c,ShotResult r,double now,
   if(r==ShotResult::Acerto){ s.x=sheetX(lx); s.y=sheetY(lz); }
   else if(r==ShotResult::Longa||r==ShotResult::Lateral){ s.xo=sheetX(lx); s.yo=sheetY(lz); }
   if(std::isfinite(netY)) s.netH=netY*100.f;
-  // v0.6.5: medidas da trajetoria (do contato com a raquete ate o quique/queda)
-  if(c.phase==Candidate::Outgoing && c.path.size()>=4){
-    // velocidade de saida: media das amostras 2 a 4 (a 1a pode cruzar o contato)
-    const auto& a0=c.path[1]; const auto& a1=c.path[std::min<size_t>(4,c.path.size()-1)];
-    const float dt=a1.first-a0.first;
-    if(dt>1e-3f){
-      const Vec3 v{(a1.second.x-a0.second.x)/dt,(a1.second.y-a0.second.y)/dt,(a1.second.z-a0.second.z)/dt};
-      // corrige a gravidade no meio do intervalo para obter a velocidade vertical no inicio
-      const float vy0=v.y+kGravity*(0.5f*dt+a0.first);
-      const float horiz=std::sqrt(v.x*v.x+v.z*v.z);
-      s.velKmh=std::sqrt(horiz*horiz+vy0*vy0)*3.6f;
-      s.angVert=std::atan2(vy0,horiz)*57.29578f;
-      s.direcao=std::atan2(v.x,v.z)*57.29578f;
+  // v0.6.6: altura maxima, velocidade media e ponto de contato
+  if(c.phase==Candidate::Outgoing && c.path.size()>=3){
+    // a ultima amostra pode ser depois do quique/queda: fica de fora
+    const size_t n=c.path.size()-1;
+    float dist=0.f, hm=-1e9f;
+    for(size_t i=1;i<n;++i){
+      const Vec3& p=c.path[i-1].second; const Vec3& q=c.path[i].second;
+      dist+=std::sqrt((q.x-p.x)*(q.x-p.x)+(q.y-p.y)*(q.y-p.y)+(q.z-p.z)*(q.z-p.z));
     }
-    s.hContato=c.path[0].second.y*100.f; s.yContato=sheetY(c.path[0].second.z);
-    float hm=-1e9f, zm=0;
-    for(const auto& q:c.path) if(q.second.y>hm){ hm=q.second.y; zm=q.second.z; }
-    s.hMax=hm*100.f; s.yHMax=sheetY(zm);
-    if(r!=ShotResult::Indeterminado) s.tVoo=static_cast<float>(now-c.hitTime);
-    // pontos da trajetoria: ~1 a cada 2 quadros, no maximo 60 por tentativa
-    const size_t step=std::max<size_t>(1,(c.path.size()+59)/60);
-    for(size_t i=0;i<c.path.size();i+=step){
-      const auto& q=c.path[i];
-      s.traj.push_back({static_cast<int16_t>(std::lround(q.first*100.f)),
-                        static_cast<int16_t>(std::lround(sheetX(q.second.x))),
-                        static_cast<int16_t>(std::lround(sheetY(q.second.z))),
-                        static_cast<int16_t>(std::lround(q.second.y*100.f))});
-    }
+    for(size_t i=0;i<n;++i) hm=std::max(hm,c.path[i].second.y);
+    const float dt=c.path[n-1].first-c.path[0].first;
+    if(dt>0.02f) s.velMedKmh=dist/dt*3.6f;
+    s.hMax=hm*100.f;
+    s.xContato=sheetX(c.contact.x); s.yContato=sheetY(c.contact.z); s.hContato=c.contact.y*100.f;
   }
-  LOGI("v0.6.5: tentativa %d alvo %s -> %s X=%.1f Y=%.1f Xfora=%.1f Yfora=%.1f rede=%.1f "
-       "vel=%.1f km/h ang=%.1f dir=%.1f hmax=%.1f tvoo=%.2f (%s, %s)",
+  LOGI("v0.6.6: tentativa %d alvo %s -> %s X=%.1f Y=%.1f Xfora=%.1f Yfora=%.1f rede=%.1f "
+       "vel_media=%.1f km/h hmax=%.1f contato=(%.1f, %.1f, %.1f) (%s, %s)",
        s.index,targetLabel(s.index),resultName(r),s.x,s.y,s.xo,s.yo,s.netH,
-       s.velKmh,s.angVert,s.direcao,s.hMax,s.tVoo,c.name.c_str(),frameName(c.frame));
+       s.velMedKmh,s.hMax,s.xContato,s.yContato,s.hContato,c.name.c_str(),frameName(c.frame));
   c.path.clear();
   c.phase=Candidate::Idle; c.shot=-1;
   maybeFinishBlock(now,"tentativa resolvida");
@@ -1473,6 +1465,9 @@ static void processSample(Candidate& c,const Vec3& W,double now){
           if(f>=0){ c.frame=f; c.frameDecided=true; }
         }
         Vec3 L2=toTableFrame(c.frame,W);
+        // contato com a raquete: entre a ultima amostra chegando e a primeira
+        // saindo; e o ponto mais proximo do jogador (menor Y) dos dois.
+        { const Vec3 prev=toTableFrame(c.frame,c.w1); c.contact=(prev.z<L2.z)?prev:L2; }
         c.phase=Candidate::Outgoing; c.phaseStart=now; c.maxZ=L2.z; c.yAtMaxZ=L2.y;
         c.descValid=false; c.desc0Valid=false;
         c.hitTime=now; c.path.clear(); c.path.push_back({0.f,L2});
@@ -1586,8 +1581,7 @@ static RowCalc rowCalc(const ShotRecord& s){
 static const char* kCsvHeader=
   "Tentativa;Alvo;Lado;Resultado;Erro_total;X_cm;Y_cm;Alvo_X_cm;Alvo_Y_cm;dX_cm;dY_cm;"
   "Erro_radial_cm;X_fora_cm;Y_fora_cm;Erro_radial_estendido_cm;Folga_sobre_rede_cm;Tempo_s;"
-  "Vel_saida_kmh;Angulo_vertical_graus;Direcao_graus;Altura_contato_cm;Y_contato_cm;"
-  "Altura_max_cm;Y_altura_max_cm;Tempo_voo_s\n";
+  "Altura_max_cm;Vel_media_kmh;X_contato_cm;Y_contato_cm;Altura_contato_cm\n";
 
 static std::string buildCsv(){
   std::string csv=kCsvHeader;
@@ -1601,26 +1595,15 @@ static std::string buildCsv(){
          fmtNum(r.dx,1,true)+";"+fmtNum(r.dy,1,true)+";"+fmtNum(r.er,1,true)+";"+
          fmtNum(s.xo,1,true)+";"+fmtNum(s.yo,1,true)+";"+fmtNum(r.ero,1,true)+";"+
          fmtNum(r.netVsTop,1,true)+";"+fmtNum(s.t,2,true)+";"+
-         fmtNum(s.velKmh,1,true)+";"+fmtNum(s.angVert,1,true)+";"+fmtNum(s.direcao,1,true)+";"+
-         fmtNum(s.hContato,1,true)+";"+fmtNum(s.yContato,1,true)+";"+
-         fmtNum(s.hMax,1,true)+";"+fmtNum(s.yHMax,1,true)+";"+fmtNum(s.tVoo,2,true)+"\n";
+         fmtNum(s.hMax,1,true)+";"+fmtNum(s.velMedKmh,1,true)+";"+
+         fmtNum(s.xContato,1,true)+";"+fmtNum(s.yContato,1,true)+";"+fmtNum(s.hContato,1,true)+"\n";
   }
-  return csv;
-}
-// v0.6.5: trajetoria ponto a ponto (vista lateral = Y x Altura)
-static std::string buildTrajCsv(){
-  std::string csv="Tentativa;Alvo;Resultado;t_s;X_cm;Y_cm;Altura_cm\n";
-  for(const auto& s:trk.shots)
-    for(const auto& q:s.traj)
-      csv+=std::to_string(s.index)+";"+targetLabel(s.index)+";"+resultName(s.result)+";"+
-           fmtNum(q[0]/100.f,2,true)+";"+std::to_string(q[1])+";"+std::to_string(q[2])+";"+
-           std::to_string(q[3])+"\n";
   return csv;
 }
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.5\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.6\",\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
@@ -1633,19 +1616,9 @@ static std::string buildJson(const std::string& id,int block,const std::string& 
        jsonNum(s.x)+","+jsonNum(s.y)+","+jsonNum(targetXcm(s.index))+","+jsonNum(targetYcm())+","+
        jsonNum(r.dx)+","+jsonNum(r.dy)+","+jsonNum(r.er)+","+jsonNum(s.xo)+","+jsonNum(s.yo)+","+
        jsonNum(r.ero)+","+jsonNum(r.netVsTop)+","+fmtNum(s.t,2,false)+","+
-       jsonNum(s.velKmh)+","+jsonNum(s.angVert)+","+jsonNum(s.direcao)+","+
-       jsonNum(s.hContato)+","+jsonNum(s.yContato)+","+jsonNum(s.hMax)+","+jsonNum(s.yHMax)+","+
-       (std::isfinite(s.tVoo)?fmtNum(s.tVoo,2,false):std::string("null"))+"]";
+       jsonNum(s.hMax)+","+jsonNum(s.velMedKmh)+","+
+       jsonNum(s.xContato)+","+jsonNum(s.yContato)+","+jsonNum(s.hContato)+"]";
   }
-  // v0.6.5: trajetorias compactas [tentativa, t(cs), X, Y, H] em cm inteiros
-  j+="],\"traj\":[";
-  first=true;
-  for(const auto& s:trk.shots)
-    for(const auto& q:s.traj){
-      if(!first) j+=","; first=false;
-      j+="["+std::to_string(s.index)+","+std::to_string(q[0])+","+std::to_string(q[1])+","+
-         std::to_string(q[2])+","+std::to_string(q[3])+"]";
-    }
   return j+"]}";
 }
 static int nextBlockNumber(){
@@ -1683,19 +1656,21 @@ static void finishBlock(bool complete,const char* why){
   const std::string csvPath=g_dataDir+"/csv/"+id+".csv";
   const std::string jsonPath=g_dataDir+"/pendentes/"+id+".json";
   const bool okCsv=writeText(csvPath,buildCsv());
-  writeText(g_dataDir+"/csv/"+id+"_trajetorias.csv",buildTrajCsv());
   const bool okJson=writeText(jsonPath,buildJson(id,block,stamp,complete));
   LOGI("v0.6.0: CSV %s (%s); JSON %s",csvPath.c_str(),okCsv?"ok":"FALHOU",okJson?"ok":"FALHOU");
   if(okJson) startUpload(jsonPath);
 }
+static void blockAbort(const char* why);
 static void maybeFinishBlock(double now,const char* why){
   if(!trk.blockActive) return;
   bool anyOpen=false;
   for(const auto& s:trk.shots) if(s.result==ShotResult::Pendente) anyOpen=true;
   if(static_cast<int>(trk.shots.size())>=kSeriesLaunches && !anyOpen){ finishBlock(true,why); return; }
   // Robo parou (30 liberados) e nao ha bola em jogo ha 5 s.
-  if(drill.state==DrillState::Finished && !anyOpen && now-trk.lastRelease>5.0)
-    finishBlock(static_cast<int>(trk.shots.size())>=kSeriesLaunches,"robo parado");
+  if(drill.state==DrillState::Finished && !anyOpen && now-trk.lastRelease>5.0){
+    if(static_cast<int>(trk.shots.size())>=kSeriesLaunches) finishBlock(true,"robo parado");
+    else blockAbort("robo parou antes de 30 tentativas detectadas");
+  }
 }
 
 static void logBallClasses();
@@ -1716,8 +1691,17 @@ static void blockBegin(){
   static bool classesLogged=false;
   if(!classesLogged){ classesLogged=true; logBallClasses(); }
 }
+// v0.6.6: bloco interrompido (botao B, robo desligado, troca de exercicio)
+// e descartado: so blocos completos de 30 viram planilha.
 static void blockAbort(const char* why){
-  if(trk.blockActive) finishBlock(static_cast<int>(trk.shots.size())>=kSeriesLaunches,why);
+  if(!trk.blockActive) return;
+  bool complete=static_cast<int>(trk.shots.size())>=kSeriesLaunches;
+  for(const auto& s:trk.shots) if(s.result==ShotResult::Pendente) complete=false;
+  if(complete){ finishBlock(true,why); return; }
+  LOGI("v0.6.6: bloco interrompido (%s) com %zu tentativas: descartado, sem planilha",
+       why,trk.shots.size());
+  trk.blockActive=false; trk.shots.clear();
+  for(auto& c:trk.cands){ c.phase=Candidate::Idle; c.shot=-1; c.path.clear(); }
 }
 
 // --- procura de objetos que podem ser a bola --------------------------------
@@ -1805,7 +1789,7 @@ static bool sendRequest(void* req,const char* what){
 // v0.6.4: o Unity do Eleven removeu UnityWebRequest.Put/Post (codigo nao usado
 // pelo jogo e apagado no build). O envio usa so Get: o JSON vai em pedacos
 // (?id=&part=&total=&data=), e o script remonta e cria a planilha no ultimo.
-static constexpr size_t kChunkBytes=1500;
+static constexpr size_t kChunkBytes=3000;
 static void sendCurrentChunk(){
   auto& a=drill.api;
   const std::string sep=g_cfg.url.find('?')==std::string::npos?"?":"&";
@@ -1851,7 +1835,16 @@ static std::string oldestPending(){
   std::string best;
   while(dirent* e=readdir(d)){
     std::string n=e->d_name;
-    if(n.size()>5 && n.compare(n.size()-5,5,".json")==0 && (best.empty()||n<best)) best=n;
+    if(n.size()<=5 || n.compare(n.size()-5,5,".json")!=0) continue;
+    // v0.6.6: bloco incompleto de versoes antigas nunca e enviado
+    const std::string full=g_dataDir+"/pendentes/"+n;
+    if(readText(full).find("\"completo\":false")!=std::string::npos){
+      makeDirs(g_dataDir+"/descartados");
+      std::rename(full.c_str(),(g_dataDir+"/descartados/"+n).c_str());
+      LOGI("v0.6.6: %s era de bloco interrompido; movido para descartados",n.c_str());
+      continue;
+    }
+    if(best.empty()||n<best) best=n;
   }
   closedir(d);
   return best.empty()?std::string():g_dataDir+"/pendentes/"+best;
@@ -1983,15 +1976,15 @@ static void lockOnBall(){
   const Candidate* best=nullptr;
   for(const auto& c:trk.cands) if(c.shotsStarted>=2 && (!best||c.shotsStarted>best->shotsStarted)) best=&c;
   if(!best) return;
+  trk.lockedName=best->name; // copia antes de mover os candidatos
   std::vector<Candidate> keep;
   for(auto& c:trk.cands){
     if(c.shotsStarted>0 || c.phase!=Candidate::Idle){ keep.push_back(std::move(c)); c.tr.h=0; }
     else c.tr.reset();
   }
-  trk.lockedName=best->name;
   trk.cands=std::move(keep);
   trk.locked=true;
-  LOGI("v0.6.5: bola identificada: %s; acompanhando %zu objeto(s), sem novas varreduras",
+  LOGI("v0.6.6: bola identificada: %s; acompanhando %zu objeto(s), sem novas varreduras",
        trk.lockedName.c_str(),trk.cands.size());
 }
 static void trackerTick(void* self){
@@ -2182,6 +2175,14 @@ static void hookedUpdate(void* self,const void* mi) {
   refreshPreset();
   if(originalUpdate) originalUpdate(self,mi);
   // Retry until the headset's rendering camera is available.
+  if(drill.displayNeedsRebuild){
+    const auto t=SteadyClock::now();
+    if(t-drill.lastRebuild>std::chrono::seconds(2)){
+      drill.lastRebuild=t;
+      createCountdownDisplay();
+      if(drill.displayReady){ drill.displayNeedsRebuild=false; drill.shown=-2; LOGI("v0.6.6: visor recriado"); }
+    }
+  }
   attachDisplayToCamera();
   { const double t=nowSeconds();
     if(g_lastUpdateCall>=0) g_maxUpdateGap=std::max(g_maxUpdateGap,t-g_lastUpdateCall);
@@ -2381,10 +2382,10 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.5 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v0.6.6 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.5: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v0.6.6: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
   loadConfig();
   createTargets();
   installTraining();
