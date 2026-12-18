@@ -1,4 +1,4 @@
-// Eleven Table Tennis / Quest 3 - v0.6.0: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
+// Eleven Table Tennis / Quest 3 - v0.6.1: rastreio da bola, planilha por bloco (CSV + Google Drive); alvos A/B da v0.5.0
 // Native Scotland2 mod: runs at late_load, when Unity IL2CPP has initialized.
 // Only limits launches when the BH30C0 preset is the sole active saved shot.
 // IL2CPP runtime_invoke: value-type params point to value storage (e.g. &Vec3),
@@ -25,7 +25,7 @@
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.0", 0};
+static CModInfo info{"eleven-quest-targets", "0.6.1", 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -378,6 +378,7 @@ using ImageGetClassCount=size_t(*)(void*);
 using ImageGetClass=void*(*)(void*,size_t);
 using ClassGetName=const char*(*)(void*);
 using ClassGetNamespace=const char*(*)(void*);
+using Il2CppFree=void(*)(void*);
 
 struct ApiExtra {
   bool ready=false;
@@ -387,6 +388,7 @@ struct ApiExtra {
   TypeGetName type_get_name{};
   ImageGetClassCount image_class_count{}; ImageGetClass image_get_class{};
   ClassGetName class_get_name{}; ClassGetNamespace class_get_namespace{};
+  Il2CppFree il2cpp_free{};
   bool init(void* h) {
     if(ready) return true;
     if(!h) return false;
@@ -403,6 +405,7 @@ struct ApiExtra {
     image_get_class=reinterpret_cast<ImageGetClass>(sym("il2cpp_image_get_class"));
     class_get_name=reinterpret_cast<ClassGetName>(sym("il2cpp_class_get_name"));
     class_get_namespace=reinterpret_cast<ClassGetNamespace>(sym("il2cpp_class_get_namespace"));
+    il2cpp_free=reinterpret_cast<Il2CppFree>(sym("il2cpp_free"));
     ready=(gc_new&&gc_get&&gc_free);
     if(!ready) LOGE("v0.6.0: gchandle IL2CPP indisponivel; rastreio da bola desligado");
     return ready;
@@ -432,7 +435,9 @@ static void* findMethodTyped(void* klass,const char* name,
     for(const char* want:params){
       char* got=X.type_get_name(X.method_get_param(m,i++));
       if(!got || std::strcmp(got,want)!=0) ok=false;
-      if(got) std::free(got);
+      // v0.6.1: memoria do IL2CPP vem do alocador do Unity; liberar com
+      // std::free derrubava o jogo ao abrir. Usa il2cpp_free (ou nao libera).
+      if(got && X.il2cpp_free) X.il2cpp_free(got);
       if(!ok) break;
     }
     if(ok) return m;
@@ -1421,7 +1426,7 @@ static std::string buildCsv(){
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.0\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.1\",\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
@@ -1486,6 +1491,7 @@ static void maybeFinishBlock(double now,const char* why){
     finishBlock(static_cast<int>(trk.shots.size())>=kSeriesLaunches,"robo parado");
 }
 
+static void logBallClasses();
 static void blockBegin(){
   if(!trk.ready||!g_frame.valid) return;
   if(trk.blockActive) return;
@@ -1495,6 +1501,8 @@ static void blockBegin(){
   trk.releasePending=false;
   for(auto& c:trk.cands){ c.phase=Candidate::Idle; c.shot=-1; c.havePrev=false; c.haveV=false; }
   LOGI("v0.6.0: bloco iniciado; participante=%s",g_cfg.participante.c_str());
+  static bool classesLogged=false;
+  if(!classesLogged){ classesLogged=true; logBallClasses(); }
 }
 static void blockAbort(const char* why){
   if(trk.blockActive) finishBlock(false,why);
@@ -1729,7 +1737,7 @@ static void initTracker(){
   LOGI("v0.6.0: UnityWebRequest %s (Put=%s Get=%s Send=%s)",
        (trk.uwrPut&&trk.uwrSend&&trk.uwrIsDone)?"pronto":"INDISPONIVEL",
        trk.uwrPut?"ok":"nao",trk.uwrGet?"ok":"nao",trk.uwrSend?"ok":"nao");
-  logBallClasses();
+  // v0.6.1: a lista de classes "Ball" sai no inicio do primeiro bloco, nao ao abrir o jogo.
 }
 static void noteLaunchReleased(){
   if(!trk.blockActive) return;
@@ -1951,10 +1959,10 @@ static void installTraining() {
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.0 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v0.6.1 alvos A/B; 30 bolas; planilha por bloco");
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.0: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v0.6.1: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
   loadConfig();
   createTargets();
   installTraining();

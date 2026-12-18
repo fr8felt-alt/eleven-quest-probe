@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.6.0: rastreia a bola em cada tentativa do Backhand 30 Bolas e, ao fim do bloco, salva CSV no Quest e envia a planilha (X, Y, erro radial, erros totais) ao Google Drive. Mantem alvos A/B, countdown de 15s e limite de 30 bolas.",
+  "description": "v0.6.1 (corrige travamento ao abrir): rastreia a bola em cada tentativa do Backhand 30 Bolas e, ao fim do bloco, salva CSV no Quest e envia a planilha (X, Y, erro radial, erros totais) ao Google Drive. Mantem alvos A/B, countdown de 15s e limite de 30 bolas.",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"
