@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.6.6"
+#define MOD_VER "0.6.7"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -1606,46 +1606,45 @@ static RowCalc rowCalc(const ShotRecord& s){
   if(std::isfinite(s.netH)) r.netVsTop=s.netH-kNetH*100.f;
   return r;
 }
+// v0.6.7: planilha enxuta - so o quique (vista de cima) e a passagem pela rede.
+// Bola de erro (rede, longa, lateral, sem rebatida, indeterminada): X, Y, dX, dY e
+// erro radial = 0 (codigo de "erro total" para o SPSS). Altura na rede = altura do
+// CENTRO da bola sobre o tampo quando cruza a rede; folga = altura - 15,25.
 static const char* kCsvHeader=
-  "Tentativa;Alvo;Lado;Resultado;Erro_total;X_cm;Y_cm;Alvo_X_cm;Alvo_Y_cm;dX_cm;dY_cm;"
-  "Erro_radial_cm;X_fora_cm;Y_fora_cm;Erro_radial_estendido_cm;Folga_sobre_rede_cm;Tempo_s;"
-  "Altura_max_cm;Vel_media_kmh;X_contato_cm;Y_contato_cm;Altura_contato_cm\n";
+  "Tentativa;Alvo;Resultado;X_cm;Y_cm;dX_cm;dY_cm;Erro_radial_cm;Altura_rede_cm;Folga_rede_cm\n";
+
+struct SheetRow { float x,y,dx,dy,er,netH,folga; };
+static SheetRow sheetRow(const ShotRecord& s){
+  const RowCalc r=rowCalc(s);
+  SheetRow o{0,0,0,0,0,NAN,NAN};
+  if(s.result==ShotResult::Acerto && std::isfinite(s.x)){ o.x=s.x; o.y=s.y; o.dx=r.dx; o.dy=r.dy; o.er=r.er; }
+  if(std::isfinite(s.netH)){ o.netH=s.netH; o.folga=r.netVsTop; }
+  return o;
+}
 
 static std::string buildCsv(){
   std::string csv=kCsvHeader;
   for(const auto& s:trk.shots){
-    const RowCalc r=rowCalc(s);
-    csv+=std::to_string(s.index)+";"+targetLabel(s.index)+";"+
-         (shotTargetIsRight(s.index)?"Direita":"Esquerda")+";"+resultName(s.result)+";"+
-         (s.result==ShotResult::Indeterminado?"":(isTotalError(s.result)?"1":"0"))+";"+
-         fmtNum(s.x,1,true)+";"+fmtNum(s.y,1,true)+";"+
-         fmtNum(targetXcm(s.index),1,true)+";"+fmtNum(targetYcm(),1,true)+";"+
-         fmtNum(r.dx,1,true)+";"+fmtNum(r.dy,1,true)+";"+fmtNum(r.er,1,true)+";"+
-         fmtNum(s.xo,1,true)+";"+fmtNum(s.yo,1,true)+";"+fmtNum(r.ero,1,true)+";"+
-         fmtNum(r.netVsTop,1,true)+";"+fmtNum(s.t,2,true)+";"+
-         fmtNum(s.hMax,1,true)+";"+fmtNum(s.velMedKmh,1,true)+";"+
-         fmtNum(s.xContato,1,true)+";"+fmtNum(s.yContato,1,true)+";"+fmtNum(s.hContato,1,true)+"\n";
+    const SheetRow o=sheetRow(s);
+    csv+=std::to_string(s.index)+";"+targetLabel(s.index)+";"+resultName(s.result)+";"+
+         fmtNum(o.x,1,true)+";"+fmtNum(o.y,1,true)+";"+fmtNum(o.dx,1,true)+";"+fmtNum(o.dy,1,true)+";"+
+         fmtNum(o.er,1,true)+";"+fmtNum(o.netH,1,true)+";"+fmtNum(o.folga,1,true)+"\n";
   }
   return csv;
 }
 static std::string buildJson(const std::string& id,int block,const std::string& stamp,bool complete){
   std::string j="{\"token\":"+jsonStr(g_cfg.token)+",\"id\":"+jsonStr(id)+
     ",\"participante\":"+jsonStr(g_cfg.participante)+",\"bloco\":"+std::to_string(block)+
-    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"0.6.6\",\"mao\":"+
+    ",\"data\":"+jsonStr(stamp)+",\"versao\":\"" MOD_VER "\",\"formato\":2,\"mao\":"+
     jsonStr(g_cfg.canhoto?"canhoto":"destro")+",\"completo\":"+(complete?"true":"false")+
     ",\"lancamentos\":"+std::to_string(trk.released)+",\"linhas\":[";
   bool first=true;
   for(const auto& s:trk.shots){
-    const RowCalc r=rowCalc(s);
+    const SheetRow o=sheetRow(s);
     if(!first) j+=","; first=false;
-    j+="["+std::to_string(s.index)+","+jsonStr(targetLabel(s.index))+","+
-       jsonStr(shotTargetIsRight(s.index)?"Direita":"Esquerda")+","+jsonStr(resultName(s.result))+","+
-       (s.result==ShotResult::Indeterminado?"null":(isTotalError(s.result)?"1":"0"))+","+
-       jsonNum(s.x)+","+jsonNum(s.y)+","+jsonNum(targetXcm(s.index))+","+jsonNum(targetYcm())+","+
-       jsonNum(r.dx)+","+jsonNum(r.dy)+","+jsonNum(r.er)+","+jsonNum(s.xo)+","+jsonNum(s.yo)+","+
-       jsonNum(r.ero)+","+jsonNum(r.netVsTop)+","+fmtNum(s.t,2,false)+","+
-       jsonNum(s.hMax)+","+jsonNum(s.velMedKmh)+","+
-       jsonNum(s.xContato)+","+jsonNum(s.yContato)+","+jsonNum(s.hContato)+"]";
+    j+="["+std::to_string(s.index)+","+jsonStr(targetLabel(s.index))+","+jsonStr(resultName(s.result))+","+
+       jsonNum(o.x)+","+jsonNum(o.y)+","+jsonNum(o.dx)+","+jsonNum(o.dy)+","+jsonNum(o.er)+","+
+       jsonNum(o.netH)+","+jsonNum(o.folga)+"]";
   }
   return j+"]}";
 }
