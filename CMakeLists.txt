@@ -23,4 +23,10 @@ target_include_directories(eleven_quest_targets PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/external"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/scotland2/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/external/scotland2")
-target_link_libraries(eleven_quest_targets PRIVATE dobby_static log dl)
+option(ELEVEN_CAM "v0.7.0-cam: grava visoes superior e lateral" OFF)
+if(ELEVEN_CAM)
+  target_compile_definitions(eleven_quest_targets PRIVATE ELEVEN_CAM=1)
+  target_link_libraries(eleven_quest_targets PRIVATE dobby_static log dl mediandk)
+else()
+  target_link_libraries(eleven_quest_targets PRIVATE dobby_static log dl)
+endif()

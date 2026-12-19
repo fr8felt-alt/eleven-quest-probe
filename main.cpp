@@ -23,22 +23,39 @@
 #include <ctime>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <mutex>
+#ifdef ELEVEN_CAM
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaMuxer.h>
+#include <media/NdkMediaFormat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <thread>
+#include <condition_variable>
+#include <deque>
+#include <atomic>
+#define MOD_VER "0.7.0-cam"
+#else
+#define MOD_VER "0.6.6"
+#endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
 
 static constexpr const char* TAG = "ElevenTargets";
-static CModInfo info{"eleven-quest-targets", "0.6.6", 0};
+static CModInfo info{"eleven-quest-targets", MOD_VER, 0};
 #define MOD_EXTERN_FUNC extern "C" __attribute__((visibility("default")))
 // v0.6.2: cada mensagem vai para o Logcat E para um arquivo no proprio Quest
 // (ElevenTraining/log_mod.txt), porque o buffer do Logcat e sobrescrito rapido.
 static char g_logPath[256]="";
 static std::FILE* g_logFile=nullptr;
 static long g_logBytes=0;
+static std::mutex g_logMutex; // v0.7.0-cam: a thread do video tambem escreve no log
 __attribute__((format(printf,2,3)))
 static void modLog(int prio,const char* fmt,...){
   char msg[1024];
   va_list ap; va_start(ap,fmt); std::vsnprintf(msg,sizeof(msg),fmt,ap); va_end(ap);
   __android_log_print(prio,TAG,"%s",msg);
+  std::lock_guard<std::mutex> lock(g_logMutex);
   if(!g_logPath[0]) return;
   if(!g_logFile){
     g_logFile=std::fopen(g_logPath,"a");
@@ -519,6 +536,14 @@ static std::string readText(const std::string& path){
   if(!f) return {};
   return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
 }
+#ifdef ELEVEN_CAM
+namespace cam {
+static void parseOption(const std::string& k,const std::string& v);
+static void start();
+static void stop(bool keep,const std::string& id);
+static void tick(int shotIndex);
+}
+#endif
 static void parseConfig(const std::string& text){
   size_t pos=0;
   while(pos<text.size()){
@@ -533,6 +558,9 @@ static void parseConfig(const std::string& text){
     else if(k=="participante" && !v.empty()) g_cfg.participante=v;
     else if(k=="mao") g_cfg.canhoto=(v=="canhoto"||v=="Canhoto"||v=="CANHOTO");
     else if(k=="exercicio") g_cfg.qualquerExercicio=!(v=="bh30"||v=="BH30"||v=="BH30C0");
+#ifdef ELEVEN_CAM
+    else cam::parseOption(k,v);
+#endif
   }
 }
 static const char* kConfigTemplate =
@@ -1639,12 +1667,19 @@ static void finishBlock(bool complete,const char* why){
   if(trk.shots.empty()){
     LOGE("v0.6.0: bloco encerrado (%s) sem tentativas detectadas; nada salvo. "
          "Envie este Logcat: ele lista os objetos candidatos a bola.",why);
+#ifdef ELEVEN_CAM
+    cam::stop(false,"");
+#endif
     return;
   }
   int hits=0,errs=0; for(const auto& s:trk.shots){ hits+=s.result==ShotResult::Acerto; errs+=isTotalError(s.result); }
   LOGI("v0.6.0: bloco encerrado (%s): tentativas=%zu acertos=%d erros_totais=%d lancamentos=%d",
        why,trk.shots.size(),hits,errs,trk.released);
+#ifdef ELEVEN_CAM
+  if(g_dataDir.empty()){ cam::stop(false,""); return; }
+#else
   if(g_dataDir.empty()) return;
+#endif
   const int block=nextBlockNumber();
   char stamp[32]="", fileStamp[32]="";
   std::time_t t=std::time(nullptr); std::tm tmv{};
@@ -1655,6 +1690,9 @@ static void finishBlock(bool complete,const char* why){
   const std::string id=safeName(g_cfg.participante)+"_Bloco"+blockTxt+"_"+fileStamp;
   const std::string csvPath=g_dataDir+"/csv/"+id+".csv";
   const std::string jsonPath=g_dataDir+"/pendentes/"+id+".json";
+#ifdef ELEVEN_CAM
+  cam::stop(true,id); // videos/<id>_superior.mp4 e _lateral.mp4
+#endif
   const bool okCsv=writeText(csvPath,buildCsv());
   const bool okJson=writeText(jsonPath,buildJson(id,block,stamp,complete));
   LOGI("v0.6.0: CSV %s (%s); JSON %s",csvPath.c_str(),okCsv?"ok":"FALHOU",okJson?"ok":"FALHOU");
@@ -1690,6 +1728,9 @@ static void blockBegin(){
   LOGI("v0.6.5: bloco %d da sessao iniciado; participante=%s",trk.blocksStarted,g_cfg.participante.c_str());
   static bool classesLogged=false;
   if(!classesLogged){ classesLogged=true; logBallClasses(); }
+#ifdef ELEVEN_CAM
+  cam::start();
+#endif
 }
 // v0.6.6: bloco interrompido (botao B, robo desligado, troca de exercicio)
 // e descartado: so blocos completos de 30 viram planilha.
@@ -1702,6 +1743,9 @@ static void blockAbort(const char* why){
        why,trk.shots.size());
   trk.blockActive=false; trk.shots.clear();
   for(auto& c:trk.cands){ c.phase=Candidate::Idle; c.shot=-1; c.path.clear(); }
+#ifdef ELEVEN_CAM
+  cam::stop(false,"");
+#endif
 }
 
 // --- procura de objetos que podem ser a bola --------------------------------
@@ -1992,6 +2036,9 @@ static void trackerTick(void* self){
   if(now-trk.lastTick<0.001) return; // varios BallLaunchers no mesmo quadro
   const double gap=trk.lastTick<0?0.0:now-trk.lastTick;
   trk.lastTick=now;
+#ifdef ELEVEN_CAM
+  cam::tick(static_cast<int>(trk.shots.size()));
+#endif
   if(trk.ready || trk.uwrIsDone) pollUpload(now);
   if(!trk.ready || !trk.blockActive) return;
   if(!drillEnabled() || self!=drill.activeLauncher) return;
@@ -2378,14 +2425,17 @@ static void installTraining() {
   refreshPreset(true);
 }
 
+#ifdef ELEVEN_CAM
+#include "cam.inc"
+#endif
 } // namespace
 
 MOD_EXTERN_FUNC void setup(CModInfo* output) noexcept {
   *output=info;
-  LOGI("setup: v0.6.6 alvos A/B; 30 bolas; planilha por bloco");
+  LOGI("setup: v%s alvos A/B; 30 bolas; planilha por bloco",MOD_VER);
 }
 MOD_EXTERN_FUNC void late_load() noexcept {
-  LOGI("late_load v0.6.6: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco");
+  LOGI("late_load v%s: alvos A/B; HUD 15s; rastreio da bola e planilha por bloco",MOD_VER);
   loadConfig();
   createTargets();
   installTraining();
