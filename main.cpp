@@ -34,7 +34,7 @@
 #include <condition_variable>
 #include <deque>
 #include <atomic>
-#define MOD_VER "0.7.0-cam"
+#define MOD_VER "0.7.1-cam"
 #else
 #define MOD_VER "0.6.6"
 #endif

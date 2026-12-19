@@ -5,7 +5,7 @@
 // Como funciona:
 //  - no inicio do bloco (fim da contagem de 15 s) cria duas cameras ORTOGRAFICAS
 //    fixas na mesa visivel, desenhando lado a lado numa RenderTexture:
-//      [ superior 640x640 | lateral 960x640 ]  (x cam_escala)
+//      [ superior 640x1088 (mesa inteira) | lateral 1024x640 ]  (x cam_escala)
 //  - a cada quadro: ReadPixels -> copia -> fila; uma thread separada converte
 //    para YUV e codifica DOIS .mp4 (H.264, MediaCodec do Android) sem tocar no jogo
 //  - bloco completo: renomeia para videos/<id>_superior.mp4 e _lateral.mp4,
@@ -16,11 +16,14 @@
 // ============================================================================
 namespace cam {
 
-// ---- geometria das vistas (m, referencial da mesa visivel) -----------------
+// ---- geometria das vistas (m, referencial da MESA FISICA) -------------------
+// v0.7.1: a mesa que aparece na tela e a mesa fisica (centro do tampo em
+// (0; 0,76; 0), sem rotacao) - a mesma da bola. A v0.7.0 usava a SurfaceSpace
+// e a camera saiu 42 cm para a esquerda e 5 cm para tras.
 // +X = direita de quem joga, +Y = para cima, +Z = para o lado do robo; z=0 na rede.
-static constexpr float kTopCenterZ=0.685f, kTopHalf=0.80f, kTopHeight=1.60f;
+static constexpr float kTopHalf=1.55f, kTopHeight=1.60f;      // superior: mesa INTEIRA (3,1 m)
 static constexpr float kSideX=1.25f, kSideCenterY=0.35f, kSideHalf=1.00f;
-static constexpr int kBaseTopW=640, kBaseH=640, kBaseSideW=960;
+static constexpr int kBaseTopW=640, kBaseTopH=1088, kBaseSideW=1024, kBaseSideH=640;
 
 static int align16(float v){ int i=static_cast<int>(v+0.5f); i=(i+8)/16*16; return std::max(16,i); }
 
@@ -89,7 +92,10 @@ struct Encoder {
     if(idx<0){ drain(false); idx=AMediaCodec_dequeueInputBuffer(codec,20000); }
     if(idx<0) return;
     size_t cap=0; uint8_t* buf=AMediaCodec_getInputBuffer(codec,idx,&cap);
-    const size_t need=static_cast<size_t>(stride)*slice+static_cast<size_t>(stride)*(h/2);
+    // v0.7.1: a ultima linha de cor so precisa de w bytes (nao do stride inteiro);
+    // na v0.7.0 a lateral (stride 1024) falhou por 64 bytes.
+    const size_t need=static_cast<size_t>(stride)*slice+static_cast<size_t>(stride)*(h/2-1)+w;
+    const size_t full=std::min(cap,static_cast<size_t>(stride)*slice+static_cast<size_t>(stride)*(h/2));
     if(!buf||cap<need){ LOGE("cam: buffer pequeno (%zu < %zu)",cap,need); failed=true;
       AMediaCodec_queueInputBuffer(codec,idx,0,0,pts,0); return; }
     uint8_t* Y=buf; uint8_t* UV=buf+static_cast<size_t>(stride)*slice;
@@ -106,7 +112,7 @@ struct Encoder {
         }
       }
     }
-    AMediaCodec_queueInputBuffer(codec,idx,0,need,pts,0);
+    AMediaCodec_queueInputBuffer(codec,idx,0,full,pts,0);
     lastPts=pts; ++frames;
     drain(false);
   }
@@ -133,7 +139,7 @@ struct Worker {
   std::thread th; std::mutex m; std::condition_variable cv;
   std::deque<Frame> q; std::vector<std::vector<uint8_t>*> pool;
   bool stop=false, keep=false; std::string finalBase;
-  Encoder top, side; int fullW=0, topW=0, sideW=0, H=0;
+  Encoder top, side; int fullW=0, topW=0, sideW=0;
   std::atomic<long> dropped{0};
   std::string tmpTop, tmpSide;
   void run(){
@@ -174,7 +180,7 @@ struct State {
   void *rtCtor=nullptr,*rtCreate=nullptr,*rtRelease=nullptr,*rtGetActive=nullptr,*rtSetActive=nullptr;
   void *texCtor=nullptr,*readPixels=nullptr,*getRaw=nullptr;
   Pinned goTop,goSide,rt,tex;
-  int topW=kBaseTopW,sideW=kBaseSideW,H=kBaseH,fullW=kBaseTopW+kBaseSideW;
+  int topW=kBaseTopW,topH=kBaseTopH,sideW=kBaseSideW,sideH=kBaseSideH,fullW=kBaseTopW+kBaseSideW,fullH=kBaseTopH;
   double t0=0,lastCapture=-1; int warmup=0; int failStreak=0;
   std::vector<double> frameTimes; std::vector<int> frameShot;
   Worker* w=nullptr;
@@ -185,7 +191,7 @@ struct State {
 static State S;
 
 // opcoes do config.txt
-static bool g_enabled=true; static float g_scale=1.0f; static int g_fpsCap=0; static int g_kbps=8000;
+static bool g_enabled=true; static float g_scale=1.0f; static int g_fpsCap=0; static int g_kbps=10000;
 static void parseOption(const std::string& k,const std::string& v){
   if(k=="cam") g_enabled=!(v=="0"||v=="desligado"||v=="nao"||v=="off");
   else if(k=="cam_escala"){ float s=std::strtof(v.c_str(),nullptr); if(s>=0.5f&&s<=2.0f) g_scale=s; }
@@ -278,9 +284,8 @@ static void* makeCamera(const char* name,const Vec3& localPos,const Quaternion& 
   void* type=a.type_get_object(a.class_get_type(S.camClass));
   void* camera=call1(a,S.addComponent,go,type);
   if(!camera){ LOGE("cam: AddComponent(Camera) falhou"); return nullptr; }
-  const Vec3 wp=[&]{ Vec3 o=rotateByQuaternion(g_frame.q,localPos);
-                     return Vec3{g_frame.anchor.x+o.x,g_frame.anchor.y+o.y,g_frame.anchor.z+o.z}; }();
-  Quaternion wr=qmul(g_frame.q,localRot);
+  const Vec3 wp{localPos.x,localPos.y+kPhysTableY,localPos.z};   // mesa fisica
+  Quaternion wr=localRot;
   void* tr=a.call(S.goGetTransform,go);
   write1(a,S.setPos,tr,(void*)&wp); write1(a,S.setRot,tr,&wr);
   int eyeNone=0; bool ortho=true; float depth=-50.f;
@@ -313,26 +318,30 @@ static void writeSidecar(const std::string& base){
     std::string l(line); for(auto& ch:l) if(ch=='.') ch=','; csv+=l;
   }
   writeText(base+"_quadros.csv",csv);
-  const float pxTop=S.H/(2*kTopHalf), pxSide=S.H/(2*kSideHalf); // px por metro
-  char cal[1600];
+  const float pxTop=S.topH/(2*kTopHalf), pxSide=S.sideH/(2*kSideHalf); // px por metro
+  auto tu=[&](float x){ return S.topW/2.f+x*pxTop; };  auto tv=[&](float z){ return S.topH/2.f-z*pxTop; };
+  auto su=[&](float z){ return S.sideW/2.f+z*pxSide; };
+  const float tableV=S.sideH/2.f+kSideCenterY*pxSide;
+  char cal[1800];
   std::snprintf(cal,sizeof(cal),
-    "Calibracao dos videos (cameras ortograficas: escala igual em todo o quadro)\n\n"
-    "SUPERIOR (%s_superior.mp4): %dx%d px, %.2f px/cm.\n"
-    "  Mostra a metade do ROBO; rede embaixo, fundo em cima, X para a direita.\n"
-    "  Origem da planilha (canto esquerdo da rede, X=0 Y=0): pixel (%.1f; %.1f) contado do canto SUPERIOR esquerdo.\n"
-    "  Canto direito da rede (X=152,5 Y=0): pixel (%.1f; %.1f). Canto esquerdo do fundo (X=0 Y=137): pixel (%.1f; %.1f).\n\n"
-    "LATERAL (%s_lateral.mp4): %dx%d px, %.2f px/cm.\n"
-    "  Vista do lado DIREITO do jogador: jogador a esquerda, robo a direita.\n"
-    "  Rede (topo da mesa, Y=0): pixel (%.1f; %.1f). Fundo do robo (Y=137): pixel (%.1f; %.1f). Topo da mesa na linha v=%.1f.\n\n"
-    "No Tracker: use a fita de calibracao entre dois cantos conhecidos (ex.: os dois cantos da rede = 152,5 cm)\n"
-    "e ponha a origem no canto esquerdo da rede. Tempo de cada quadro (mesmo relogio do Tempo_s da planilha): %s_quadros.csv\n",
-    pathBase(base).c_str(), S.topW,S.H, pxTop/100.f,
-    (kTopHalf-kTableHalfW)*pxTop, (kTopCenterZ+kTopHalf)*pxTop,
-    (kTopHalf+kTableHalfW)*pxTop,(kTopCenterZ+kTopHalf)*pxTop,
-    (kTopHalf-kTableHalfW)*pxTop,(kTopCenterZ+kTopHalf-kTableHalfL)*pxTop,
-    pathBase(base).c_str(), S.sideW,S.H, pxSide/100.f,
-    S.sideW/2.f,(kSideHalf+kSideCenterY)*pxSide, S.sideW/2.f+kTableHalfL*pxSide,(kSideHalf+kSideCenterY)*pxSide,
-    (kSideHalf+kSideCenterY)*pxSide,
+    "Calibracao dos videos (cameras ortograficas: escala igual em todo o quadro)\n"
+    "Pixels contados a partir do canto SUPERIOR esquerdo do video.\n\n"
+    "SUPERIOR (%s_superior.mp4): %dx%d px, %.2f px/cm. Mesa INTEIRA: jogador embaixo, robo em cima.\n"
+    "  Rede: de (%.1f; %.1f) a (%.1f; %.1f). Centro da mesa: (%.1f; %.1f).\n"
+    "  Origem da planilha (canto esquerdo da rede, lado do robo; X=0 Y=0): (%.1f; %.1f).\n"
+    "  Cantos do fundo do robo: (%.1f; %.1f) e (%.1f; %.1f). Cantos do lado do jogador: (%.1f; %.1f) e (%.1f; %.1f).\n\n"
+    "LATERAL (%s_lateral.mp4): %dx%d px, %.2f px/cm. Vista do lado DIREITO do jogador: jogador a esquerda, robo a direita.\n"
+    "  Topo da mesa na linha v=%.1f. Rede em u=%.1f. Fundo do jogador u=%.1f; fundo do robo u=%.1f.\n\n"
+    "No Tracker: calibre com a fita entre dois cantos conhecidos (largura da mesa = 152,5 cm;\n"
+    "comprimento = 274 cm) e ponha a origem onde quiser. Tempo de cada quadro (mesmo relogio do\n"
+    "Tempo_s da planilha): %s_quadros.csv\n",
+    pathBase(base).c_str(), S.topW,S.topH, pxTop/100.f,
+    tu(-kTableHalfW),tv(0),tu(kTableHalfW),tv(0), tu(0),tv(0),
+    tu(-kTableHalfW),tv(0),
+    tu(-kTableHalfW),tv(kTableHalfL),tu(kTableHalfW),tv(kTableHalfL),
+    tu(-kTableHalfW),tv(-kTableHalfL),tu(kTableHalfW),tv(-kTableHalfL),
+    pathBase(base).c_str(), S.sideW,S.sideH, pxSide/100.f,
+    tableV, su(0), su(-kTableHalfL), su(kTableHalfL),
     pathBase(base).c_str());
   writeText(base+"_calibracao.txt",cal);
 }
@@ -343,42 +352,43 @@ static void start(){
   if(!resolve()) return;
   if(S.w){ if(S.w->th.joinable()) S.w->th.join(); delete S.w; S.w=nullptr; }
   auto& a=S.a;
-  S.topW=align16(kBaseTopW*g_scale); S.sideW=align16(kBaseSideW*g_scale); S.H=align16(kBaseH*g_scale);
-  S.fullW=S.topW+S.sideW;
+  S.topW=align16(kBaseTopW*g_scale); S.topH=align16(kBaseTopH*g_scale);
+  S.sideW=align16(kBaseSideW*g_scale); S.sideH=align16(kBaseSideH*g_scale);
+  S.fullW=S.topW+S.sideW; S.fullH=std::max(S.topH,S.sideH);
   // RenderTexture e textura de leitura
-  void* rt=S.objNew(S.rtClass); int w=S.fullW,h=S.H,depth=24;
+  void* rt=S.objNew(S.rtClass); int w=S.fullW,h=S.fullH,depth=24;
   if(!rt||!inv(S.rtCtor,rt,{&w,&h,&depth},"RenderTexture")){ LOGE("cam: RenderTexture falhou"); return; }
   S.rt.set(rt); if(S.rtCreate) a.call(S.rtCreate,rt);
   void* tex=S.objNew(S.texClass); int fmt=4/*RGBA32*/; bool mip=false;
   if(!tex||!inv(S.texCtor,tex,{&w,&h,&fmt,&mip},"Texture2D")){ LOGE("cam: Texture2D falhou"); destroyUnity(); return; }
   S.tex.set(tex);
   refreshTableFrame();
-  const float fw=static_cast<float>(S.fullW);
+  const float fw=static_cast<float>(S.fullW), fh=static_cast<float>(S.fullH);
   // superior: olhando para baixo, "cima" da imagem = fundo do robo, direita = +X
   Quaternion qTop=fromBasis({1,0,0},{0,0,1},{0,-1,0});
-  void* gTop=makeCamera("ElevenCamSuperior",{0,kTopHeight,kTopCenterZ},qTop,kTopHalf,
-                        {0,0,S.topW/fw,1},0.05f,kTopHeight+0.5f);
+  void* gTop=makeCamera("ElevenCamSuperior",{0,kTopHeight,0},qTop,kTopHalf,
+                        {0,0,S.topW/fw,S.topH/fh},0.05f,kTopHeight+0.5f);
   // lateral: do lado direito do jogador olhando para -X; direita da imagem = robo
   Quaternion qSide=fromBasis({0,0,1},{0,1,0},{-1,0,0});
   void* gSide=makeCamera("ElevenCamLateral",{kSideX,kSideCenterY,0},qSide,kSideHalf,
-                         {S.topW/fw,0,S.sideW/fw,1},0.05f,kSideX+3.5f);
+                         {S.topW/fw,0,S.sideW/fw,S.sideH/fh},0.05f,kSideX+3.5f);
   if(!gTop||!gSide){ if(gTop) S.goTop.set(gTop); if(gSide) S.goSide.set(gSide); destroyUnity(); return; }
   S.goTop.set(gTop); S.goSide.set(gSide);
   // codificadores
   makeDirs(g_dataDir+"/videos");
   S.w=new Worker(); auto* W=S.w;
-  W->fullW=S.fullW; W->topW=S.topW; W->sideW=S.sideW; W->H=S.H;
+  W->fullW=S.fullW; W->topW=S.topW; W->sideW=S.sideW;
   W->tmpTop=g_dataDir+"/videos/gravando_superior.mp4"; W->tmpSide=g_dataDir+"/videos/gravando_lateral.mp4";
-  if(!W->top.open(W->tmpTop,S.topW,S.H,72,g_kbps*2/5) || !W->side.open(W->tmpSide,S.sideW,S.H,72,g_kbps*3/5)){
+  if(!W->top.open(W->tmpTop,S.topW,S.topH,90,g_kbps/2) || !W->side.open(W->tmpSide,S.sideW,S.sideH,90,g_kbps/2)){
     W->top.close(false,""); W->side.close(false,""); delete W; S.w=nullptr; destroyUnity(); return;
   }
-  for(int i=0;i<6;++i) W->pool.push_back(new std::vector<uint8_t>(static_cast<size_t>(S.fullW)*S.H*4));
+  for(int i=0;i<6;++i) W->pool.push_back(new std::vector<uint8_t>(static_cast<size_t>(S.fullW)*S.fullH*4));
   W->th=std::thread([W]{ W->run(); });
   S.recording=true; S.t0=nowSeconds(); S.lastCapture=-1; S.warmup=2; S.failStreak=0;
   S.frameTimes.clear(); S.frameShot.clear();
   S.statStart=S.t0; S.sumDt=S.maxDt=S.sumCap=S.maxCap=0; S.nTick=S.nCap=0; S.droppedLogged=0;
   LOGI("cam: gravando (superior %dx%d + lateral %dx%d, escala %.2f, fps max %s, %d kbps, leitura %s)",
-       S.topW,S.H,S.sideW,S.H,g_scale,g_fpsCap?std::to_string(g_fpsCap).c_str():"todo quadro",g_kbps,
+       S.topW,S.topH,S.sideW,S.sideH,g_scale,g_fpsCap?std::to_string(g_fpsCap).c_str():"todo quadro",g_kbps,
        S.writable?"direta":"GetRawTextureData");
 }
 
@@ -422,14 +432,14 @@ static void tick(int shotIndex){
   const double c0=nowSeconds();
   void* prev=a.call(S.rtGetActive,nullptr);
   bool ok=inv(S.rtSetActive,nullptr,{rt},"RenderTexture.active");
-  Rect r{0,0,static_cast<float>(S.fullW),static_cast<float>(S.H)}; int zero=0;
+  Rect r{0,0,static_cast<float>(S.fullW),static_cast<float>(S.fullH)}; int zero=0;
   ok=ok&&inv(S.readPixels,tex,{&r,&zero,&zero},"ReadPixels");
   inv(S.rtSetActive,nullptr,{prev},"RenderTexture.active");
   const uint8_t* data=nullptr;
   if(ok){
     if(S.writable) data=static_cast<const uint8_t*>(S.writable(tex,0));
     else if(auto* arr=static_cast<Array*>(a.call(S.getRaw,tex)))
-      if(arr->max_length>=static_cast<uintptr_t>(S.fullW)*S.H*4) data=reinterpret_cast<const uint8_t*>(&arr->items[0]);
+      if(arr->max_length>=static_cast<uintptr_t>(S.fullW)*S.fullH*4) data=reinterpret_cast<const uint8_t*>(&arr->items[0]);
   }
   if(!data){
     if(++S.failStreak>=30){ LOGE("cam: leitura da imagem falhando; gravacao encerrada"); stop(false,""); }
