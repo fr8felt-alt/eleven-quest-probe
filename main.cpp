@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.6.7"
+#define MOD_VER "0.6.8"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -2252,6 +2252,90 @@ static void hookedUpdate(void* self,const void* mi) {
     }
   }
 }
+// ---- v0.6.8 (diagnostico) --------------------------------------------------
+// 1) Qual objeto chama LaunchBall (robo do Ball Machine x outros lancadores,
+//    ex.: a tela de raquetes). 2) Onde fica o painel de predefinicoes
+//    ("Lancamentos da maquina"), para esconde-lo na contagem na proxima versao.
+static std::string diagPath(Api& a,void* getName,void* getParent,void* tr,int maxDepth=14){
+  std::string p;
+  for(int d=0; tr && d<maxDepth; ++d){
+    if(!p.empty()) p+=" < ";
+    p+=unityNameAscii(a.call(getName,tr));
+    tr=a.call(getParent,tr);
+  }
+  return p;
+}
+static std::string lowerAscii(std::string s){ for(auto& c:s) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; }
+static void diagLauncher(void* self){
+  static std::vector<void*> seen;
+  for(void* s:seen) if(s==self) return;
+  if(seen.size()<32) seen.push_back(self);
+  Api a; if(!a.init()) return;
+  const char* core="UnityEngine.CoreModule.dll";
+  void* comp=a.klass(core,"UnityEngine","Component"); void* go=a.klass(core,"UnityEngine","GameObject");
+  void* tr=a.klass(core,"UnityEngine","Transform"); void* obj=a.klass(core,"UnityEngine","Object");
+  void* getGo=a.method(comp,"get_gameObject",0); void* getTr=a.method(go,"get_transform",0);
+  void* getParent=a.method(tr,"get_parent",0); void* getName=a.method(obj,"get_name",0);
+  if(!getGo||!getTr||!getParent||!getName) return;
+  void* g=a.call(getGo,self); void* t=g?a.call(getTr,g):nullptr;
+  LOGI("v0.6.8 diag: lancador %p (n%zu) = %s",self,seen.size(),diagPath(a,getName,getParent,t).c_str());
+}
+static void diagPresetPanel(){
+  static int runs=0; if(++runs>3) return;
+  Api a; if(!a.init()) return;
+  const char* core="UnityEngine.CoreModule.dll";
+  void* comp=a.klass(core,"UnityEngine","Component"); void* go=a.klass(core,"UnityEngine","GameObject");
+  void* tr=a.klass(core,"UnityEngine","Transform"); void* obj=a.klass(core,"UnityEngine","Object");
+  void* getGo=a.method(comp,"get_gameObject",0); void* getTr=a.method(go,"get_transform",0);
+  void* getParent=a.method(tr,"get_parent",0); void* getName=a.method(obj,"get_name",0);
+  void* getActive=a.method(go,"get_activeInHierarchy",0);
+  void* findAll=findMethodTyped(obj,"FindObjectsOfType",{"System.Type"});
+  if(!findAll) findAll=a.method(obj,"FindObjectsOfType",1);
+  void* tmp=a.klass("Unity.TextMeshPro.dll","TMPro","TMP_Text");
+  void* getText=tmp?a.method(tmp,"get_text",0):nullptr;
+  LOGI("v0.6.8 diag: painel - findObjects=%d TMP_Text=%d get_text=%d",!!findAll,!!tmp,!!getText);
+  if(!getGo||!getTr||!getParent||!getName||!findAll) return;
+  auto activeGo=[&](void* g){ if(!getActive||!g) return true; void* b=a.call(getActive,g);
+    return !b || *reinterpret_cast<uint8_t*>(a.unbox(b))!=0; };
+  // (a) textos visiveis com palavras do painel
+  if(tmp && getText){
+    void* type=a.type_get_object(a.class_get_type(tmp));
+    auto arr=reinterpret_cast<Array*>(call1(a,findAll,nullptr,type));
+    int n=0, hits=0;
+    if(arr && arr->max_length<20000){
+      n=static_cast<int>(arr->max_length);
+      for(uintptr_t i=0;i<arr->max_length && hits<40;++i){
+        void* c=arr->items[i]; if(!c) continue;
+        std::string txt=lowerAscii(unityNameAscii(a.call(getText,c)));
+        static const char* keys[]={"amentos","launch","predef","preset","backhand","forehand","adicionar"};
+        bool hit=false; for(const char* k:keys) if(txt.find(k)!=std::string::npos){ hit=true; break; }
+        if(!hit) continue;
+        void* g=a.call(getGo,c); if(!activeGo(g)) continue;
+        ++hits;
+        LOGI("v0.6.8 diag: texto \"%s\" em %s",txt.substr(0,40).c_str(),
+             diagPath(a,getName,getParent,a.call(getTr,g)).c_str());
+      }
+    }
+    LOGI("v0.6.8 diag: %d textos TMP ativos/inativos, %d com palavras do painel",n,hits);
+  }
+  // (b) GameObjects ativos com nomes de menu/painel
+  void* goType=a.type_get_object(a.class_get_type(tr));
+  auto arr=reinterpret_cast<Array*>(call1(a,findAll,nullptr,goType));
+  int hits=0;
+  if(arr && arr->max_length<50000){
+    for(uintptr_t i=0;i<arr->max_length && hits<80;++i){
+      void* t=arr->items[i]; if(!t) continue;
+      std::string n=lowerAscii(unityNameAscii(a.call(getName,t)));
+      static const char* keys[]={"launch","preset","drill","machine","menu","panel","list","scroll","canvas","tablet","ui"};
+      bool hit=false; for(const char* k:keys) if(n.find(k)!=std::string::npos){ hit=true; break; }
+      if(!hit) continue;
+      ++hits;
+      LOGI("v0.6.8 diag: objeto %s",diagPath(a,getName,getParent,t,6).c_str());
+    }
+    LOGI("v0.6.8 diag: %zu transforms ativos, %d com nomes de painel",static_cast<size_t>(arr->max_length),hits);
+  }
+}
+
 static void hookedLaunch(void* self,const void* mi) {
   if(!originalLaunchBall) return;
   ++drill.launchesSeen;
@@ -2286,7 +2370,9 @@ static void hookedLaunch(void* self,const void* mi) {
       startNewSeries(why);
     }
   }
+  diagLauncher(self); // v0.6.8
   if(drill.state==DrillState::Idle || drill.activeLauncher!=self){
+    diagPresetPanel(); // v0.6.8
     drill.activeLauncher=self;
     drill.launches=0;
     drill.state=DrillState::Countdown;
