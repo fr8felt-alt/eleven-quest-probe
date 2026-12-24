@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.7.1"
+#define MOD_VER "0.7.2"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -2306,6 +2306,7 @@ static double g_lastLaunchCall=-1;
 // ficam bloqueadas e o proprio mod lanca no Update, no tempo exato.
 static const void* g_launchMi=nullptr;
 static double g_nextLaunch=-1, g_machinePeriod=0;
+static void setPresetListVisible(void* launcher,bool visible); // v0.7.2
 static void releaseBall(void* self){
   originalLaunchBall(self,g_launchMi);
   ++drill.launches;
@@ -2314,7 +2315,8 @@ static void releaseBall(void* self){
        g_cfg.intervaloS>0?" (intervalo do mod)":"");
   if(drill.launches>=seriesN()){
     drill.state=DrillState::Finished;
-    LOGI("Treino v0.6.8: %d/%d; novos lancamentos bloqueados ate desligar o lancador",drill.launches,seriesN());
+    LOGI("Treino v0.6.8: %d/%d; maquina parada (B = novo bloco)",drill.launches,seriesN());
+    setPresetListVisible(nullptr,true); // v0.7.2: lista volta assim que acabam as bolas
   }
 }
 static void onRunning(){ g_nextLaunch=nowSeconds(); }
@@ -2322,9 +2324,10 @@ static void scheduledLaunch(void* self){
   if(g_cfg.intervaloS<=0 || drill.state!=DrillState::Running || !g_launchMi ||
      drill.launches>=seriesN()) return;
   const double now=nowSeconds();
-  // so lanca enquanto a maquina estiver ligada (ela segue chamando LaunchBall)
-  const double alive=g_machinePeriod>0?std::max(1.0,1.5*g_machinePeriod+0.3):3.0;
-  if(g_lastLaunchCall<0 || now-g_lastLaunchCall>alive) return;
+  // v0.7.2: sem "sinal de vida" da maquina. Esta funcao roda no Update do proprio
+  // lancador, que so existe com a maquina ligada; desligar = OnDisable = para tudo.
+  // (Na v0.7.1 a maquina chamava a cada 4,7 s, o mod esperava por ela e soltava
+  // 2 bolas seguidas: intervalos 4,68 s / 1,32 s.)
   if(now<g_nextLaunch) return;
   releaseBall(self);
   g_nextLaunch+=g_cfg.intervaloS;

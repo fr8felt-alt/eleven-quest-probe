@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.7.1: maquina para nas 30 bolas e a planilha e salva; B comeca serie nova; intervalo em segundos e bolas pelo config.txt; lista some no bloco.",
+  "description": "v0.7.2: intervalo em segundos exato (sem bolas duplas); maquina para nas 30 e a lista volta; B comeca novo bloco; planilha enxuta.",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"
