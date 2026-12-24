@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.6.9"
+#define MOD_VER "0.7.0"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -996,8 +996,11 @@ static const char* selectionName(PresetSelection s) {
     default: return "JSON indisponivel";
   }
 }
+// v0.7.0: B cancela o bloco e o mod fica em espera (bolas normais) ate a maquina
+// ser desligada/religada ou B ser apertado de novo (inicia a serie na marra).
+static bool g_suppressAuto=false, g_armedByB=false;
 static bool drillEnabled(){
-  return drill.selection==PresetSelection::Backhand30 || g_cfg.qualquerExercicio;
+  return true; // v0.7.0: a predefinicao e lida na tela (detectPreset30); o JSON nao reflete a escolha
 }
 
 // Segments: top, top-left, top-right, middle, bottom-left, bottom-right, bottom.
@@ -2381,6 +2384,7 @@ static void startNewSeries(const char* reason){
   setPresetListVisible(nullptr,true); // v0.6.9
   LOGI("v0.6.2: nova serie (%s): a proxima tentativa do robo inicia a contagem de 15 s",reason);
 }
+static void onRestartButton(const char* why);
 static void pollRestartButton(){
   if(!g_in.inited) initRestartInput();
   if(!drillEnabled()) return;
@@ -2390,7 +2394,19 @@ static void pollRestartButton(){
   if(now-g_in.lastPress<1.0) return;   // evita duplo clique
   g_in.lastPress=now;
   LOGI("v0.6.2: botao %s apertado",which);
-  startNewSeries(which[0]=='B'?"botao B":"botao Y");
+  onRestartButton(which[0]=='B'?"botao B":"botao Y");
+}
+static void onRestartButton(const char* why){
+  if(drill.state==DrillState::Idle){
+    // em espera: B inicia uma serie nova (contagem na proxima bola do robo)
+    g_armedByB=true; g_suppressAuto=false;
+    LOGI("v0.7.0: %s em espera: proxima bola do robo inicia a contagem de 15 s",why);
+  } else {
+    // durante contagem/bloco: B cancela e libera a maquina (sem nova contagem automatica)
+    startNewSeries(why);
+    g_suppressAuto=true; g_armedByB=false;
+    LOGI("v0.7.0: %s cancelou a serie; maquina livre. Para nova serie: aperte B de novo, ou desligue e religue a maquina",why);
+  }
 }
 
 static void hookedUpdate(void* self,const void* mi) {
@@ -2519,11 +2535,108 @@ static void diagPresetPanel(){
   }
 }
 
+// v0.7.0: qual predefinicao esta marcada na lista da maquina de bolas.
+// Retorna 1 = "Backhand 30 bolas", 0 = outra, -1 = nao deu para saber.
+// Le os itens de ShotList/ScrollingList/Presets: titulo (TMP_Text) e marcacao
+// (Toggle do Unity, ou campo booleano de "selecionado" no script do item).
+static int g_presetDetect=-1; static std::string g_presetName;
+static int (*g_detectOverride)()=nullptr; // so para testes
+static bool isSelectionField(const std::string& n){
+  const std::string l=lowerStr(n);
+  return l.find("select")!=std::string::npos || l=="ison" || l=="_ison" || l.find("checked")!=std::string::npos ||
+         l.find("enabledshot")!=std::string::npos || l.find("isactive")!=std::string::npos;
+}
+static int detectPreset30(void* launcher,bool verbose){
+  Api a; if(!a.init()||!X.init(a.handle)) return -1;
+  const char* core="UnityEngine.CoreModule.dll";
+  void* comp=a.klass(core,"UnityEngine","Component"); void* go=a.klass(core,"UnityEngine","GameObject");
+  void* tr=a.klass(core,"UnityEngine","Transform"); void* obj=a.klass(core,"UnityEngine","Object");
+  static void *getGo,*getTr,*getParent,*getName,*find,*childCount,*getChild,*inChildren,*getComps,*tmpText,*isOn,*tmpType,*toggleType,*monoType;
+  static bool ok=false, tried=false;
+  if(!tried){
+    tried=true;
+    getGo=a.method(comp,"get_gameObject",0); getTr=a.method(go,"get_transform",0);
+    getParent=a.method(tr,"get_parent",0); getName=a.method(obj,"get_name",0);
+    find=findMethodTyped(tr,"Find",{"System.String"}); childCount=a.method(tr,"get_childCount",0);
+    getChild=findMethodTyped(tr,"GetChild",{"System.Int32"});
+    inChildren=findMethodTyped(comp,"GetComponentInChildren",{"System.Type","System.Boolean"});
+    getComps=findMethodTyped(go,"GetComponents",{"System.Type"});
+    void* tmp=a.klass("Unity.TextMeshPro.dll","TMPro","TMP_Text"); tmpText=tmp?a.method(tmp,"get_text",0):nullptr;
+    tmpType=tmp?a.type_get_object(a.class_get_type(tmp)):nullptr;
+    void* tog=a.klass("UnityEngine.UI.dll","UnityEngine.UI","Toggle"); isOn=tog?a.method(tog,"get_isOn",0):nullptr;
+    toggleType=tog?a.type_get_object(a.class_get_type(tog)):nullptr;
+    void* mono=a.klass(core,"UnityEngine","MonoBehaviour"); monoType=mono?a.type_get_object(a.class_get_type(mono)):nullptr;
+    ok=getGo&&getTr&&getParent&&getName&&find&&childCount&&getChild&&inChildren&&tmpText&&tmpType;
+    LOGI("v0.7.0: leitura da predefinicao: metodos=%d toggle=%d componentes=%d",ok,!!isOn,!!getComps);
+  }
+  if(!ok||!launcher) return -1;
+  // sobe ate BallMachineNUI e desce ate a lista
+  void* g=a.call(getGo,launcher); void* t=g?a.call(getTr,g):nullptr; void* presets=nullptr;
+  for(int d=0; t && d<8; ++d){
+    if(unityNameAscii(a.call(getName,t))=="BallMachineNUI"){
+      presets=call1(a,find,t,a.str_new("BallMachineNUIContextSwitch/BallMachinePanel/BallMachineNUIContext/ShotList/ScrollingList/Presets"));
+      break;
+    }
+    t=a.call(getParent,t);
+  }
+  if(!presets){ if(verbose) LOGE("v0.7.0: lista de predefinicoes nao encontrada"); return -1; }
+  void* cnt=a.call(childCount,presets); const int n=cnt?*static_cast<int*>(a.unbox(cnt)):0;
+  using ObjGetClass=void*(*)(void*);
+  using ClassGetFields=void*(*)(void*,void**);
+  using FieldGetName=const char*(*)(void*);
+  using FieldGetType=void*(*)(void*);
+  using FieldGetOffset=size_t(*)(void*);
+  static auto objClass=reinterpret_cast<ObjGetClass>(dlsym(a.handle,"il2cpp_object_get_class"));
+  static auto getFields=reinterpret_cast<ClassGetFields>(dlsym(a.handle,"il2cpp_class_get_fields"));
+  static auto fName=reinterpret_cast<FieldGetName>(dlsym(a.handle,"il2cpp_field_get_name"));
+  static auto fType=reinterpret_cast<FieldGetType>(dlsym(a.handle,"il2cpp_field_get_type"));
+  static auto fOff=reinterpret_cast<FieldGetOffset>(dlsym(a.handle,"il2cpp_field_get_offset"));
+  int selected=-1; std::string selName; int nSel=0;
+  for(int i=0;i<n && i<40;++i){
+    int idx=i; void* item=call1(a,getChild,presets,&idx); if(!item) continue;
+    void* txt=nullptr; { bool inc=true; void* args[]={tmpType,&inc}; void* ex=nullptr; txt=a.invoke(inChildren,item,args,&ex); if(ex) txt=nullptr; }
+    const std::string title=txt?lowerStr(unityNameAscii(a.call(tmpText,txt))):"";
+    int on=-1; std::string how, fieldsDesc;
+    if(isOn && toggleType){
+      bool inc=true; void* args[]={toggleType,&inc}; void* ex=nullptr;
+      void* tg=a.invoke(inChildren,item,args,&ex);
+      if(!ex && tg){ void* b=a.call(isOn,tg); if(b){ on=*static_cast<uint8_t*>(a.unbox(b))?1:0; how="Toggle"; } }
+    }
+    // scripts do proprio item: campos booleanos (para achar o "selecionado")
+    if(getComps && monoType && objClass && getFields && fName && fType && fOff && X.type_get_name){
+      void* ig=a.call(getGo,item);
+      auto arr=ig?reinterpret_cast<Array*>(call1(a,getComps,ig,monoType)):nullptr;
+      for(uintptr_t c=0; arr && c<arr->max_length && c<8; ++c){
+        void* co=arr->items[c]; if(!co) continue;
+        void* kl=objClass(co); const char* cn=X.class_get_name?X.class_get_name(kl):"?";
+        void* iter=nullptr;
+        while(void* f=getFields(kl,&iter)){
+          char* tn=X.type_get_name(fType(f));
+          const bool isBool=tn && std::strcmp(tn,"System.Boolean")==0;
+          if(tn && X.il2cpp_free) X.il2cpp_free(tn);
+          if(!isBool || fOff(f)==0 || fOff(f)>4096) continue;
+          const std::string fn=fName(f)?fName(f):"?";
+          const int v=static_cast<uint8_t*>(co)[fOff(f)];
+          fieldsDesc+=std::string(cn?cn:"?")+"."+fn+"="+std::to_string(v)+" ";
+          if(on<0 && isSelectionField(fn)){ on=v?1:0; how=std::string(cn?cn:"?")+"."+fn; }
+        }
+      }
+    }
+    if(verbose) LOGI("v0.7.0: item %d \"%s\" marcado=%d (%s) | %s",i,title.c_str(),on,how.empty()?"?":how.c_str(),fieldsDesc.substr(0,500).c_str());
+    if(on==1){ ++nSel; selName=title;
+      selected=(title.find("30 bolas")!=std::string::npos||title.find("30 balls")!=std::string::npos)?1:0; }
+  }
+  if(nSel!=1) selected=-1; // nenhum ou mais de um marcado: nao confia
+  g_presetName=selName;
+  return selected;
+}
+
 // v0.6.9: esconde a lista "Lancamentos da maquina de bolas" (ShotList) durante o bloco.
 // Caminho visto no log da v0.6.8:
 //   BallLauncher < BallLauncherBase < BallMachineNUI
 //   ShotList < BallMachineNUIContext < BallMachinePanel < BallMachineNUIContextSwitch < BallMachineNUI
 static Pinned g_shotList; static bool g_shotListHidden=false;
+
 static void setPresetListVisible(void* launcher,bool visible){
   if(visible && !g_shotListHidden) return;
   if(!visible && g_shotListHidden) return;
@@ -2595,6 +2708,24 @@ static void hookedLaunch(void* self,const void* mi) {
   }
   diagLauncher(self); // v0.6.8
   if(drill.state==DrillState::Idle || drill.activeLauncher!=self){
+    // v0.7.0: so comeca a serie com "Backhand 30 bolas" marcada (ou se o B pediu)
+    static double lastCheck=-10; static int lastDet=-2; static std::string lastName;
+    const double tnow=nowSeconds();
+    if(tnow-lastCheck>0.5 || lastDet==-2){
+      lastCheck=tnow;
+      const bool verbose=lastDet==-2;
+      g_presetDetect=g_detectOverride?g_detectOverride():detectPreset30(self,verbose);
+      if(g_presetDetect!=lastDet || g_presetName!=lastName){
+        LOGI("v0.7.0: predefinicao marcada: %s (%s)",
+             g_presetDetect==1?"Backhand 30 bolas":g_presetDetect==0?"outra":"nao identificada",
+             g_presetName.empty()?"-":g_presetName.c_str());
+        if(lastDet!=-2 && g_presetDetect!=lastDet) g_suppressAuto=false; // trocou a predefinicao
+        lastDet=g_presetDetect; lastName=g_presetName;
+      }
+    }
+    const bool start=g_armedByB || (g_presetDetect==1 && !g_suppressAuto);
+    if(!start){ originalLaunchBall(self,mi); return; } // bola normal do jogo, sem contagem
+    g_armedByB=false;
     drill.activeLauncher=self;
     drill.launches=0;
     drill.state=DrillState::Countdown;
@@ -2618,6 +2749,7 @@ static void hookedLaunch(void* self,const void* mi) {
   releaseBall(self); // intervalo e configuracao de bola da propria maquina
 }
 static void resetSeries(void* self,const char* reason){
+  g_suppressAuto=false; g_armedByB=false; // v0.7.0: maquina desligada = volta ao normal (mesmo apos B)
   if(self!=drill.activeLauncher) return;
   setPresetListVisible(nullptr,true); // v0.6.9
   blockAbort(reason);
