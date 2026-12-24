@@ -2094,7 +2094,8 @@ static void logRacketClasses(){
   auto* d=static_cast<uint8_t*>(dict); int n; std::memcpy(&n,d+oCount,4);
   void* entries; std::memcpy(&entries,d+oEntries,sizeof(entries));
   const long oName=offOf(rubberClass,"Name"), oB=offOf(rubberClass,"Bounciness"),
-             oF=offOf(rubberClass,"Friction"), oT=offOf(rubberClass,"ThrowCoefficient"), oId=offOf(rubberClass,"Id");
+             oF=offOf(rubberClass,"Friction"), oT=offOf(rubberClass,"ThrowCoefficient"), oId=offOf(rubberClass,"Id"),
+             oLab=offOf(rubberClass,"LabBounceData");
   LOGI("v0.6.9 diag: %d borrachas no jogo (a equipada aparece em PaddleSettings frontRubber/backRubber)",n);
   if(!entries||n<=0||n>2000) return;
   auto* e=static_cast<uint8_t*>(entries)+sizeof(Obj)+2*sizeof(void*); // cabecalho do array
@@ -2108,8 +2109,9 @@ static void logRacketClasses(){
     if(oF>0) std::memcpy(&f,rb+oF,4);
     if(oT>0) std::memcpy(&th,rb+oT,4);
     if(oName>0) std::memcpy(&nm,rb+oName,sizeof(nm));
-    LOGI("v0.6.9 diag: borracha id=%d \"%s\" Bounciness=%.4g Friction=%.4g ThrowCoefficient=%.4g",
-         id,unityNameAscii(nm).c_str(),b,f,th);
+    const int lab=oLab>0?rb[oLab]:-1;
+    LOGI("v0.6.9 diag: borracha id=%d \"%s\" Bounciness=%.4g Friction=%.4g ThrowCoefficient=%.4g LabBounceData=%d",
+         id,unityNameAscii(nm).c_str(),b,f,th,lab);
   }
 }
 static void initTracker(){
