@@ -503,6 +503,8 @@ struct Config {
   std::string participante="P00";
   bool canhoto=false;
   bool qualquerExercicio=true; // v0.6.4: o Eleven nao grava a selecao no JSON na hora
+  int bolas=30;          // v0.6.8: bolas por bloco (config.txt: bolas=30)
+  double intervaloS=0;   // v0.6.8: segundos entre lancamentos; 0 = intervalo da propria maquina
 };
 static Config g_cfg;
 static std::string g_dataDir;
@@ -558,6 +560,12 @@ static void parseConfig(const std::string& text){
     else if(k=="participante" && !v.empty()) g_cfg.participante=v;
     else if(k=="mao") g_cfg.canhoto=(v=="canhoto"||v=="Canhoto"||v=="CANHOTO");
     else if(k=="exercicio") g_cfg.qualquerExercicio=!(v=="bh30"||v=="BH30"||v=="BH30C0");
+    else if(k=="bolas"){ int b=std::atoi(v.c_str()); if(b>=1&&b<=200) g_cfg.bolas=b; }
+    else if(k=="intervalo"||k=="intervalo_s"){
+      std::string s=v; for(auto& ch:s) if(ch==',') ch='.';
+      double d=std::strtod(s.c_str(),nullptr);
+      if(d==0) g_cfg.intervaloS=0; else if(d>=1.0&&d<=30.0) g_cfg.intervaloS=d;
+    }
 #ifdef ELEVEN_CAM
     else cam::parseOption(k,v);
 #endif
@@ -573,6 +581,10 @@ static const char* kConfigTemplate =
   "participante=P01\n"
   "# destro ou canhoto (canhoto espelha os alvos A e B)\n"
   "mao=destro\n"
+  "# Bolas por bloco\n"
+  "bolas=30\n"
+  "# Segundos entre um lancamento e o proximo (ex.: 2,5). 0 = usa o intervalo da maquina\n"
+  "intervalo=0\n"
   "# qualquer = 15 s + 30 bolas + planilha em qualquer exercicio da Ball Machine\n"
   "# bh30 = so quando o JSON marcar o Backhand 30 Bolas como ativo\n"
   "exercicio=qualquer\n";
@@ -632,6 +644,8 @@ static void loadConfig(){
        g_cfg.url.empty()?"VAZIA (so CSV local)":"ok",
        g_cfg.token.empty()?"vazio":"ok",
        g_dataDir.empty()?"NENHUMA":g_dataDir.c_str());
+  LOGI("v0.6.8: bolas por bloco=%d; intervalo=%s",g_cfg.bolas,
+       g_cfg.intervaloS>0?(std::to_string(g_cfg.intervaloS)+" s (lancado pelo mod)").c_str():"da maquina");
 }
 
 // Referencia da mesa para o rastreio: uma placa de alvo, filha da mesa, cuja
@@ -816,7 +830,7 @@ static void createTargets() {
 // Hook functions must run on the Unity thread: no background Unity API calls.
 // ============================================================================
 static constexpr int kCountdownSeconds = 15;
-static constexpr int kSeriesLaunches = 30;
+static int seriesN(){ return g_cfg.bolas; } // v0.6.8: config.txt bolas=
 enum class DrillState : uint8_t { Idle, Countdown, Running, Finished };
 enum class PresetSelection : uint8_t { Unavailable, Other, Backhand30 };
 using LauncherFn = void (*)(void* self, const void* methodInfo);
@@ -1465,14 +1479,16 @@ static void processSample(Candidate& c,const Vec3& W,double now){
       const bool fromRobot=L.z>0.5f && v.z<-1.5f && L.y>0.03f && L.y<1.6f && std::fabs(L.x)<1.5f;
       if(trk.blockActive && trk.releasePending && fromRobot &&
          now-trk.lastRelease<1.5 && now-trk.lastShotStart>0.6 &&
-         static_cast<int>(trk.shots.size())<kSeriesLaunches){
+         static_cast<int>(trk.shots.size())<seriesN()){
         ShotRecord rec; rec.index=static_cast<int>(trk.shots.size())+1;
         trk.shots.push_back(rec);
         c.shot=rec.index-1; c.phase=Candidate::Incoming; c.phaseStart=now;
         c.maxZ=-10.f; c.netY=NAN; c.yAtMaxZ=NAN; c.debugSamples=0;
         c.incomingMinY=1e9f; c.path.clear(); ++c.shotsStarted;
+        const double sincePrev=trk.lastShotStart>0?now-trk.lastShotStart:0.0;
         trk.lastShotStart=now; trk.releasePending=false;
-        LOGI("v0.6.5: tentativa %d iniciada (%s) z=%.2f vz=%.2f",rec.index,c.name.c_str(),L.z,v.z);
+        LOGI("v0.6.5: tentativa %d iniciada (%s) z=%.2f vz=%.2f; %.2f s desde a anterior",
+             rec.index,c.name.c_str(),L.z,v.z,sincePrev);
       }
       break;
     }
@@ -1702,15 +1718,16 @@ static void maybeFinishBlock(double now,const char* why){
   if(!trk.blockActive) return;
   bool anyOpen=false;
   for(const auto& s:trk.shots) if(s.result==ShotResult::Pendente) anyOpen=true;
-  if(static_cast<int>(trk.shots.size())>=kSeriesLaunches && !anyOpen){ finishBlock(true,why); return; }
+  if(static_cast<int>(trk.shots.size())>=seriesN() && !anyOpen){ finishBlock(true,why); return; }
   // Robo parou (30 liberados) e nao ha bola em jogo ha 5 s.
   if(drill.state==DrillState::Finished && !anyOpen && now-trk.lastRelease>5.0){
-    if(static_cast<int>(trk.shots.size())>=kSeriesLaunches) finishBlock(true,"robo parado");
+    if(static_cast<int>(trk.shots.size())>=seriesN()) finishBlock(true,"robo parado");
     else blockAbort("robo parou antes de 30 tentativas detectadas");
   }
 }
 
 static void logBallClasses();
+static void logRacketClasses(); // v0.6.8
 static void blockBegin(){
   if(!trk.ready||!g_frame.valid){
     LOGE("v0.6.2: bloco NAO iniciado: rastreio=%s mesa=%s (sem planilha neste bloco)",
@@ -1726,7 +1743,7 @@ static void blockBegin(){
   ++trk.blocksStarted;
   LOGI("v0.6.5: bloco %d da sessao iniciado; participante=%s",trk.blocksStarted,g_cfg.participante.c_str());
   static bool classesLogged=false;
-  if(!classesLogged){ classesLogged=true; logBallClasses(); }
+  if(!classesLogged){ classesLogged=true; logBallClasses(); logRacketClasses(); }
 #ifdef ELEVEN_CAM
   cam::start();
 #endif
@@ -1735,7 +1752,7 @@ static void blockBegin(){
 // e descartado: so blocos completos de 30 viram planilha.
 static void blockAbort(const char* why){
   if(!trk.blockActive) return;
-  bool complete=static_cast<int>(trk.shots.size())>=kSeriesLaunches;
+  bool complete=static_cast<int>(trk.shots.size())>=seriesN();
   for(const auto& s:trk.shots) if(s.result==ShotResult::Pendente) complete=false;
   if(complete){ finishBlock(true,why); return; }
   LOGI("v0.6.6: bloco interrompido (%s) com %zu tentativas: descartado, sem planilha",
@@ -1963,6 +1980,81 @@ static void logBallClasses(){
   }
   LOGI("v0.6.0: classes com 'Ball' no jogo (%d): %s",n,list.c_str());
 }
+
+// v0.6.8 (diagnostico): classes e campos da raquete (para forcar velocidade 86,
+// efeito 88 e controle 90 na proxima versao). Lista classes com nome de raquete,
+// seus campos e os valores numericos das instancias carregadas.
+using ClassGetFields=void*(*)(void*,void**);
+using FieldGetName=const char*(*)(void*);
+using FieldGetType=void*(*)(void*);
+using FieldGetOffset=size_t(*)(void*);
+using FieldGetFlags=int(*)(void*);
+static void logRacketClasses(){
+  auto& a=drill.api;
+  auto getFields=reinterpret_cast<ClassGetFields>(dlsym(a.handle,"il2cpp_class_get_fields"));
+  auto fName=reinterpret_cast<FieldGetName>(dlsym(a.handle,"il2cpp_field_get_name"));
+  auto fType=reinterpret_cast<FieldGetType>(dlsym(a.handle,"il2cpp_field_get_type"));
+  auto fOff=reinterpret_cast<FieldGetOffset>(dlsym(a.handle,"il2cpp_field_get_offset"));
+  auto fFlags=reinterpret_cast<FieldGetFlags>(dlsym(a.handle,"il2cpp_field_get_flags"));
+  if(!getFields||!fName||!fType||!fOff||!X.type_get_name||!X.image_class_count) { LOGE("v0.6.8 diag: API de campos indisponivel"); return; }
+  void* resources=a.klass("UnityEngine.CoreModule.dll","UnityEngine","Resources");
+  void* findAll=resources?a.method(resources,"FindObjectsOfTypeAll",1):nullptr;
+  size_t count=0; void* dom=a.domain_get(); if(!dom) return;
+  auto assemblies=a.get_assemblies(dom,&count);
+  static const char* keys[]={"paddle","racket","racquet","rubber","blade","bat"};
+  int nClasses=0;
+  for(size_t i=0;assemblies && i<count && nClasses<40;++i){
+    void* img=a.assembly_get_image(assemblies[i]); if(!img) continue;
+    const char* in=a.image_get_name(img);
+    if(!in || (std::strcmp(in,"Eleven.dll")!=0 && std::strcmp(in,"Assembly-CSharp.dll")!=0)) continue;
+    const size_t total=X.image_class_count(img);
+    for(size_t k=0;k<total && nClasses<40;++k){
+      void* kl=X.image_get_class(img,k); if(!kl) continue;
+      const char* cn=X.class_get_name(kl); if(!cn) continue;
+      const std::string low=lowerStr(cn);
+      bool hit=false; for(const char* key:keys){
+        const size_t p=low.find(key);
+        if(p==std::string::npos) continue;
+        if(std::strcmp(key,"bat")==0 && low.find("batt")!=std::string::npos) continue; // battle
+        hit=true; break; }
+      if(!hit) continue;
+      ++nClasses;
+      const char* ns=X.class_get_namespace?X.class_get_namespace(kl):"";
+      struct F{ std::string name,type; size_t off; bool st; };
+      std::vector<F> fields; std::string desc;
+      void* iter=nullptr;
+      while(void* f=getFields(kl,&iter)){
+        char* tn=X.type_get_name(fType(f));
+        F fi{fName(f)?fName(f):"?",tn?tn:"?",fOff(f),fFlags?((fFlags(f)&0x10)!=0):false};
+        if(tn && X.il2cpp_free) X.il2cpp_free(tn);
+        desc+=fi.name+":"+fi.type+(fi.st?"(static)":"")+"; ";
+        fields.push_back(fi);
+        if(fields.size()>60) break;
+      }
+      LOGI("v0.6.8 diag: classe %s.%s campos: %s",ns?ns:"",cn,desc.substr(0,900).c_str());
+      // instancias carregadas (so funciona se a classe for um objeto Unity)
+      if(!findAll) continue;
+      void* type=a.type_get_object(a.class_get_type(kl));
+      void* ex=nullptr; void* args[]={type};
+      auto arr=reinterpret_cast<Array*>(a.invoke(findAll,nullptr,args,&ex));
+      if(ex||!arr||arr->max_length>5000) continue;
+      for(uintptr_t j=0;j<arr->max_length && j<4;++j){
+        auto* o=static_cast<uint8_t*>(arr->items[j]); if(!o) continue;
+        std::string vals;
+        for(const auto& fi:fields){
+          if(fi.st||fi.off==0||fi.off>4096) continue;
+          char buf[64];
+          if(fi.type=="System.Single"){ float v; std::memcpy(&v,o+fi.off,4); std::snprintf(buf,sizeof(buf),"%s=%.4g; ",fi.name.c_str(),v); vals+=buf; }
+          else if(fi.type=="System.Int32"){ int v; std::memcpy(&v,o+fi.off,4); std::snprintf(buf,sizeof(buf),"%s=%d; ",fi.name.c_str(),v); vals+=buf; }
+          else if(fi.type=="System.Boolean"){ std::snprintf(buf,sizeof(buf),"%s=%d; ",fi.name.c_str(),o[fi.off]); vals+=buf; }
+          else if(fi.type=="System.String"){ void* s; std::memcpy(&s,o+fi.off,sizeof(s)); vals+=fi.name+"=\""+unityNameAscii(s)+"\"; "; }
+        }
+        LOGI("v0.6.8 diag:   instancia %zu de %s: %s",static_cast<size_t>(j+1),cn,vals.substr(0,900).c_str());
+      }
+    }
+  }
+  LOGI("v0.6.8 diag: %d classes com nome de raquete",nClasses);
+}
 static void initTracker(){
   auto& a=drill.api;
   if(!a.init() || !X.init(a.handle)){ LOGE("v0.6.0: IL2CPP indisponivel para rastreio"); return; }
@@ -2133,6 +2225,34 @@ struct RestartInput {
 };
 static RestartInput g_in;
 static double g_lastLaunchCall=-1;
+// v0.6.8: intervalo em segundos (config.txt intervalo=). As chamadas da maquina
+// ficam bloqueadas e o proprio mod lanca no Update, no tempo exato.
+static const void* g_launchMi=nullptr;
+static double g_nextLaunch=-1, g_machinePeriod=0;
+static void releaseBall(void* self){
+  originalLaunchBall(self,g_launchMi);
+  ++drill.launches;
+  noteLaunchReleased();
+  LOGI("Treino v0.6.8: lancamento %d/%d%s",drill.launches,seriesN(),
+       g_cfg.intervaloS>0?" (intervalo do mod)":"");
+  if(drill.launches>=seriesN()){
+    drill.state=DrillState::Finished;
+    LOGI("Treino v0.6.8: %d/%d; novos lancamentos bloqueados ate desligar o lancador",drill.launches,seriesN());
+  }
+}
+static void onRunning(){ g_nextLaunch=nowSeconds(); }
+static void scheduledLaunch(void* self){
+  if(g_cfg.intervaloS<=0 || drill.state!=DrillState::Running || !g_launchMi ||
+     drill.launches>=seriesN()) return;
+  const double now=nowSeconds();
+  // so lanca enquanto a maquina estiver ligada (ela segue chamando LaunchBall)
+  const double alive=g_machinePeriod>0?std::max(1.0,1.5*g_machinePeriod+0.3):3.0;
+  if(g_lastLaunchCall<0 || now-g_lastLaunchCall>alive) return;
+  if(now<g_nextLaunch) return;
+  releaseBall(self);
+  g_nextLaunch+=g_cfg.intervaloS;
+  if(now-g_nextLaunch>g_cfg.intervaloS) g_nextLaunch=now+g_cfg.intervaloS; // volta de pausa: sem rajada
+}
 static double g_lastUpdateCall=-1, g_maxUpdateGap=0; // v0.6.5: detecta jogo parado
 
 static void* findOvrGetDown(void* klass){
@@ -2249,8 +2369,10 @@ static void hookedUpdate(void* self,const void* mi) {
       LOGI("Treino v0.4.0: contagem encerrada; visor oculto; lancamentos liberados");
       displayValue(-1);
       blockBegin();
+      onRunning();
     }
   }
+  scheduledLaunch(self); // v0.6.8
 }
 // ---- v0.6.8 (diagnostico) --------------------------------------------------
 // 1) Qual objeto chama LaunchBall (robo do Ball Machine x outros lancadores,
@@ -2354,6 +2476,8 @@ static void hookedLaunch(void* self,const void* mi) {
     const double t=nowSeconds();
     const double gap=g_lastLaunchCall<0?0.0:t-g_lastLaunchCall;
     g_lastLaunchCall=t;
+    g_launchMi=mi;
+    if(gap>0.05 && gap<3.0) g_machinePeriod=g_machinePeriod<=0?gap:0.8*g_machinePeriod+0.2*gap;
     // v0.6.5: so conta como "religou o robo" se o jogo continuou rodando
     // durante a pausa (quadros normais). Jogo parado (headset fora do rosto,
     // menu do sistema) nao reinicia nada. Bloco em andamento nunca e reiniciado
@@ -2388,17 +2512,11 @@ static void hookedLaunch(void* self,const void* mi) {
     displayValue(-1); // Hide countdown even if a launch callback beats Update.
     LOGI("Treino v0.4.0: contagem concluida (chamada LaunchBall); visor oculto");
     blockBegin();
+    onRunning();
   }
-  if(drill.state==DrillState::Finished || drill.launches>=kSeriesLaunches) return;
-  originalLaunchBall(self,mi); // Existing launcher retains its interval and ball settings.
-  ++drill.launches;
-  noteLaunchReleased();
-  LOGI("Treino v0.4.0: LaunchBall %d/30 (contador apenas interno)",drill.launches);
-  // Do NOT render a ball counter: the display remains hidden during the drill.
-  if(drill.launches>=kSeriesLaunches){
-    drill.state=DrillState::Finished;
-    LOGI("Treino v0.3: 30/30; novos lancamentos bloqueados ate desligar o lancador");
-  }
+  if(drill.state==DrillState::Finished || drill.launches>=seriesN()) return;
+  if(g_cfg.intervaloS>0) return; // v0.6.8: o mod lanca no Update, no intervalo configurado
+  releaseBall(self); // intervalo e configuracao de bola da propria maquina
 }
 static void resetSeries(void* self,const char* reason){
   if(self!=drill.activeLauncher) return;
