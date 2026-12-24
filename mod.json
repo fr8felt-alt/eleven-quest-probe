@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.6.6",
+  "version": "0.6.9",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.6.6: so blocos completos de 30 viram planilha (interrompido = descartado); trajetoria resumida (altura maxima, velocidade media, ponto de contato); envio mais rapido; visor recriado ao voltar a Ball Machine.",
+  "description": "v0.6.9: alvos A/B; bolas e intervalo em segundos pelo config.txt; lista de lancamentos some durante o bloco; planilha enxuta (quique + altura na rede; erro total = 0).",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"
