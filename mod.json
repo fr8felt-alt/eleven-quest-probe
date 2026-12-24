@@ -4,10 +4,10 @@
   "id": "eleven-quest-targets",
   "modloader": "Scotland2",
   "author": "Eleven Training Project",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "packageId": "quest.eleven.forfunlabs",
   "packageVersion": "0.436.37_2026.9.4.18.35.33.415",
-  "description": "v0.7.0: contagem so com \"Backhand 30 bolas\" marcada; B cancela/inicia a serie; lista some no bloco; bolas e intervalo pelo config.txt; planilha enxuta.",
+  "description": "v0.7.1: maquina para nas 30 bolas e a planilha e salva; B comeca serie nova; intervalo em segundos e bolas pelo config.txt; lista some no bloco.",
   "dependencies": [],
   "modFiles": [
     "libeleven_quest_targets.so"

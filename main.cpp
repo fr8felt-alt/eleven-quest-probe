@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.7.0"
+#define MOD_VER "0.7.1"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -1483,6 +1483,14 @@ static void processSample(Candidate& c,const Vec3& W,double now){
       if(trk.blockActive && trk.releasePending && fromRobot &&
          now-trk.lastRelease<1.5 && now-trk.lastShotStart>0.6 &&
          static_cast<int>(trk.shots.size())<seriesN()){
+        // v0.7.1: a tentativa segue o numero do lancamento; bola liberada que o
+        // rastreio nao viu vira "Indeterminado" (mantem A/B alternando certo).
+        while(static_cast<int>(trk.shots.size())+1<trk.released && static_cast<int>(trk.shots.size())<seriesN()-1){
+          ShotRecord miss; miss.index=static_cast<int>(trk.shots.size())+1;
+          miss.result=ShotResult::Indeterminado; miss.t=static_cast<float>(now-trk.blockStart);
+          trk.shots.push_back(miss);
+          LOGE("v0.7.1: tentativa %d nao foi vista pelo rastreio: Indeterminado",miss.index);
+        }
         ShotRecord rec; rec.index=static_cast<int>(trk.shots.size())+1;
         trk.shots.push_back(rec);
         c.shot=rec.index-1; c.phase=Candidate::Incoming; c.phaseStart=now;
@@ -1724,8 +1732,15 @@ static void maybeFinishBlock(double now,const char* why){
   if(static_cast<int>(trk.shots.size())>=seriesN() && !anyOpen){ finishBlock(true,why); return; }
   // Robo parou (30 liberados) e nao ha bola em jogo ha 5 s.
   if(drill.state==DrillState::Finished && !anyOpen && now-trk.lastRelease>5.0){
-    if(static_cast<int>(trk.shots.size())>=seriesN()) finishBlock(true,"robo parado");
-    else blockAbort("robo parou antes de 30 tentativas detectadas");
+    // v0.7.1: todas as bolas ja foram lancadas; as que o rastreio nao viu viram
+    // "Indeterminado" e o bloco fecha com as 30 linhas.
+    while(static_cast<int>(trk.shots.size())<seriesN()){
+      ShotRecord miss; miss.index=static_cast<int>(trk.shots.size())+1;
+      miss.result=ShotResult::Indeterminado; miss.t=static_cast<float>(now-trk.blockStart);
+      trk.shots.push_back(miss);
+      LOGE("v0.7.1: tentativa %d nao foi vista pelo rastreio: Indeterminado",miss.index);
+    }
+    finishBlock(true,"robo parado");
   }
 }
 
@@ -1746,7 +1761,7 @@ static void blockBegin(){
   ++trk.blocksStarted;
   LOGI("v0.6.5: bloco %d da sessao iniciado; participante=%s",trk.blocksStarted,g_cfg.participante.c_str());
   static bool classesLogged=false;
-  if(!classesLogged){ classesLogged=true; logBallClasses(); logRacketClasses(); }
+  if(!classesLogged){ classesLogged=true; logBallClasses(); } // v0.7.1: sem o diag da raquete (travava 0,8 s na bola 1)
 #ifdef ELEVEN_CAM
   cam::start();
 #endif
@@ -2397,16 +2412,12 @@ static void pollRestartButton(){
   onRestartButton(which[0]=='B'?"botao B":"botao Y");
 }
 static void onRestartButton(const char* why){
-  if(drill.state==DrillState::Idle){
-    // em espera: B inicia uma serie nova (contagem na proxima bola do robo)
-    g_armedByB=true; g_suppressAuto=false;
-    LOGI("v0.7.0: %s em espera: proxima bola do robo inicia a contagem de 15 s",why);
-  } else {
-    // durante contagem/bloco: B cancela e libera a maquina (sem nova contagem automatica)
-    startNewSeries(why);
-    g_suppressAuto=true; g_armedByB=false;
-    LOGI("v0.7.0: %s cancelou a serie; maquina livre. Para nova serie: aperte B de novo, ou desligue e religue a maquina",why);
-  }
+  // v0.7.1: B sempre comeca uma serie nova (contagem de 15 s na proxima bola do robo).
+  // Bloco em andamento e descartado. Para liberar a maquina (trocar predefinicao):
+  // desligue a maquina.
+  if(drill.state!=DrillState::Idle) startNewSeries(why);
+  g_armedByB=true; g_suppressAuto=false;
+  LOGI("v0.7.1: %s: proxima bola do robo inicia a contagem de 15 s",why);
 }
 
 static void hookedUpdate(void* self,const void* mi) {
@@ -2695,8 +2706,11 @@ static void hookedLaunch(void* self,const void* mi) {
     // menu do sistema) nao reinicia nada. Bloco em andamento nunca e reiniciado
     // sozinho: para isso existe o botao B.
     const bool gameRan=g_maxUpdateGap<1.0;
-    const bool restart=gameRan && gap>3.0 &&
-                       (drill.state==DrillState::Finished || drill.state==DrillState::Countdown);
+    // v0.7.1: a regra "robo religado (pausa > 3 s)" foi retirada: com a maquina a
+    // cada 4,7 s ela reiniciava a serie logo apos a bola 30 e a maquina seguia
+    // lancando. Agora so o botao B ou desligar a maquina reiniciam.
+    (void)gameRan;
+    const bool restart=false;
     if(gap>3.0 && !restart)
       LOGI("v0.6.5: pausa de %.1f s nas chamadas do robo (maior intervalo entre quadros %.1f s, estado=%d): serie mantida",
            gap,g_maxUpdateGap,static_cast<int>(drill.state));
@@ -2706,7 +2720,6 @@ static void hookedLaunch(void* self,const void* mi) {
       startNewSeries(why);
     }
   }
-  diagLauncher(self); // v0.6.8
   if(drill.state==DrillState::Idle || drill.activeLauncher!=self){
     // v0.7.0: so comeca a serie com "Backhand 30 bolas" marcada (ou se o B pediu)
     static double lastCheck=-10; static int lastDet=-2; static std::string lastName;
