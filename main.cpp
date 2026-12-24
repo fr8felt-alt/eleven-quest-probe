@@ -36,7 +36,7 @@
 #include <atomic>
 #define MOD_VER "0.7.1-cam"
 #else
-#define MOD_VER "0.6.8"
+#define MOD_VER "0.6.9"
 #endif
 #include "dobby.h"
 #include "scotland2/shared/modloader.h"
@@ -2054,6 +2054,63 @@ static void logRacketClasses(){
     }
   }
   LOGI("v0.6.8 diag: %d classes com nome de raquete",nClasses);
+  // v0.6.9: borrachas do jogo (PaddleManager._rubberDictionary) e campos do material
+  using ObjGetClass=void*(*)(void*);
+  using FieldFromName=void*(*)(void*,const char*);
+  auto objClass=reinterpret_cast<ObjGetClass>(dlsym(a.handle,"il2cpp_object_get_class"));
+  auto fieldByName=reinterpret_cast<FieldFromName>(dlsym(a.handle,"il2cpp_class_get_field_from_name"));
+  if(!objClass||!fieldByName||!findAll) return;
+  auto offOf=[&](void* kl,const char* n)->long{ void* f=kl?fieldByName(kl,n):nullptr; return f?static_cast<long>(fOff(f)):-1; };
+  // classe ElevenMaterialStruct (namespace Fun.Physics), em qualquer imagem
+  for(size_t i=0;assemblies && i<count;++i){
+    void* img=a.assembly_get_image(assemblies[i]); if(!img) continue;
+    void* kl=a.class_from_name(img,"Fun.Physics","ElevenMaterialStruct"); if(!kl) continue;
+    std::string desc; void* iter=nullptr;
+    while(void* f=getFields(kl,&iter)){
+      char* tn=X.type_get_name(fType(f));
+      desc+=std::string(fName(f)?fName(f):"?")+":"+(tn?tn:"?")+"@"+std::to_string(fOff(f))+"; ";
+      if(tn && X.il2cpp_free) X.il2cpp_free(tn);
+    }
+    LOGI("v0.6.9 diag: Fun.Physics.ElevenMaterialStruct campos: %s",desc.substr(0,900).c_str());
+    break;
+  }
+  void* pmClass=nullptr; void* rubberClass=nullptr;
+  for(size_t i=0;assemblies && i<count;++i){
+    void* img=a.assembly_get_image(assemblies[i]); if(!img) continue;
+    if(!pmClass) pmClass=a.class_from_name(img,"","PaddleManager");
+    if(!rubberClass) rubberClass=a.class_from_name(img,"ELEVEN","Rubber");
+  }
+  if(!pmClass||!rubberClass){ LOGE("v0.6.9 diag: PaddleManager/Rubber nao encontrados"); return; }
+  void* ex=nullptr; void* args[]={a.type_get_object(a.class_get_type(pmClass))};
+  auto pms=reinterpret_cast<Array*>(a.invoke(findAll,nullptr,args,&ex));
+  if(ex||!pms||pms->max_length==0) { LOGE("v0.6.9 diag: sem instancia de PaddleManager"); return; }
+  auto* pm=static_cast<uint8_t*>(pms->items[0]);
+  const long oDict=offOf(pmClass,"_rubberDictionary"); if(oDict<=0) return;
+  void* dict; std::memcpy(&dict,pm+oDict,sizeof(dict)); if(!dict) { LOGE("v0.6.9 diag: _rubberDictionary vazio"); return; }
+  void* dk=objClass(dict);
+  long oEntries=offOf(dk,"_entries"); if(oEntries<0) oEntries=offOf(dk,"entries");
+  long oCount=offOf(dk,"_count"); if(oCount<0) oCount=offOf(dk,"count");
+  if(oEntries<0||oCount<0){ LOGE("v0.6.9 diag: layout do Dictionary desconhecido"); return; }
+  auto* d=static_cast<uint8_t*>(dict); int n; std::memcpy(&n,d+oCount,4);
+  void* entries; std::memcpy(&entries,d+oEntries,sizeof(entries));
+  const long oName=offOf(rubberClass,"Name"), oB=offOf(rubberClass,"Bounciness"),
+             oF=offOf(rubberClass,"Friction"), oT=offOf(rubberClass,"ThrowCoefficient"), oId=offOf(rubberClass,"Id");
+  LOGI("v0.6.9 diag: %d borrachas no jogo (a equipada aparece em PaddleSettings frontRubber/backRubber)",n);
+  if(!entries||n<=0||n>2000) return;
+  auto* e=static_cast<uint8_t*>(entries)+sizeof(Obj)+2*sizeof(void*); // cabecalho do array
+  for(int k=0;k<n && k<120;++k){
+    uint8_t* ent=e+static_cast<size_t>(k)*24; // {hash,next,key,(pad),value}
+    void* r; std::memcpy(&r,ent+16,sizeof(r)); if(!r) continue;
+    auto* rb=static_cast<uint8_t*>(r);
+    int id=0; float b=NAN,f=NAN,th=NAN; void* nm=nullptr;
+    if(oId>0) std::memcpy(&id,rb+oId,4);
+    if(oB>0) std::memcpy(&b,rb+oB,4);
+    if(oF>0) std::memcpy(&f,rb+oF,4);
+    if(oT>0) std::memcpy(&th,rb+oT,4);
+    if(oName>0) std::memcpy(&nm,rb+oName,sizeof(nm));
+    LOGI("v0.6.9 diag: borracha id=%d \"%s\" Bounciness=%.4g Friction=%.4g ThrowCoefficient=%.4g",
+         id,unityNameAscii(nm).c_str(),b,f,th);
+  }
 }
 static void initTracker(){
   auto& a=drill.api;
@@ -2311,6 +2368,7 @@ static const char* restartButtonDown(){
   }
   return nullptr;
 }
+static void setPresetListVisible(void* launcher,bool visible); // v0.6.9
 static void startNewSeries(const char* reason){
   blockAbort(reason);              // salva a planilha do bloco que estava aberto
   drill.activeLauncher=nullptr;    // proxima tentativa do robo comeca os 15 s
@@ -2318,6 +2376,7 @@ static void startNewSeries(const char* reason){
   drill.launches=0;
   drill.printedSecond=-2;
   displayValue(-1);
+  setPresetListVisible(nullptr,true); // v0.6.9
   LOGI("v0.6.2: nova serie (%s): a proxima tentativa do robo inicia a contagem de 15 s",reason);
 }
 static void pollRestartButton(){
@@ -2458,6 +2517,44 @@ static void diagPresetPanel(){
   }
 }
 
+// v0.6.9: esconde a lista "Lancamentos da maquina de bolas" (ShotList) durante o bloco.
+// Caminho visto no log da v0.6.8:
+//   BallLauncher < BallLauncherBase < BallMachineNUI
+//   ShotList < BallMachineNUIContext < BallMachinePanel < BallMachineNUIContextSwitch < BallMachineNUI
+static Pinned g_shotList; static bool g_shotListHidden=false;
+static void setPresetListVisible(void* launcher,bool visible){
+  if(visible && !g_shotListHidden) return;
+  if(!visible && g_shotListHidden) return;
+  Api a; if(!a.init()) return;
+  const char* core="UnityEngine.CoreModule.dll";
+  void* comp=a.klass(core,"UnityEngine","Component"); void* go=a.klass(core,"UnityEngine","GameObject");
+  void* tr=a.klass(core,"UnityEngine","Transform"); void* obj=a.klass(core,"UnityEngine","Object");
+  void* getGo=a.method(comp,"get_gameObject",0); void* getTr=a.method(go,"get_transform",0);
+  void* getParent=a.method(tr,"get_parent",0); void* getName=a.method(obj,"get_name",0);
+  void* find=findMethodTyped(tr,"Find",{"System.String"}); void* setActive=a.method(go,"SetActive",1);
+  if(!getGo||!getTr||!getParent||!getName||!find||!setActive){ LOGE("v0.6.9: metodos para esconder a lista indisponiveis"); return; }
+  void* list=g_shotList.get();
+  if(!visible && !list && launcher){
+    void* g=a.call(getGo,launcher); void* t=g?a.call(getTr,g):nullptr;
+    for(int d=0; t && d<8; ++d){
+      if(unityNameAscii(a.call(getName,t))=="BallMachineNUI"){
+        void* sl=call1(a,find,t,a.str_new("BallMachineNUIContextSwitch/BallMachinePanel/BallMachineNUIContext/ShotList"));
+        if(sl) list=a.call(getGo,sl);
+        break;
+      }
+      t=a.call(getParent,t);
+    }
+    if(list) g_shotList.set(list);
+    else { LOGE("v0.6.9: lista de lancamentos (ShotList) nao encontrada"); return; }
+  }
+  if(!list) return;
+  bool flag=visible;
+  if(write1(a,setActive,list,&flag)){
+    g_shotListHidden=!visible;
+    LOGI("v0.6.9: lista de lancamentos %s",visible?"de volta":"escondida durante o bloco");
+  }
+}
+
 static void hookedLaunch(void* self,const void* mi) {
   if(!originalLaunchBall) return;
   ++drill.launchesSeen;
@@ -2496,7 +2593,6 @@ static void hookedLaunch(void* self,const void* mi) {
   }
   diagLauncher(self); // v0.6.8
   if(drill.state==DrillState::Idle || drill.activeLauncher!=self){
-    diagPresetPanel(); // v0.6.8
     drill.activeLauncher=self;
     drill.launches=0;
     drill.state=DrillState::Countdown;
@@ -2504,6 +2600,7 @@ static void hookedLaunch(void* self,const void* mi) {
     drill.printedSecond=-2;
     displayValue(kCountdownSeconds);
     LOGI("Treino v0.3: primeira tentativa de lancamento: contagem de 15 s iniciada");
+    setPresetListVisible(self,false); // v0.6.9
     return; // Block first ball while counting down.
   }
   if(drill.state==DrillState::Countdown){
@@ -2520,6 +2617,7 @@ static void hookedLaunch(void* self,const void* mi) {
 }
 static void resetSeries(void* self,const char* reason){
   if(self!=drill.activeLauncher) return;
+  setPresetListVisible(nullptr,true); // v0.6.9
   blockAbort(reason);
   drill.activeLauncher=nullptr;
   drill.state=DrillState::Idle;
